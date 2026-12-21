@@ -3,6 +3,16 @@ use tauri::{
     tray::TrayIconBuilder,
     App, AppHandle, Emitter, Manager,
 };
+#[cfg(target_os = "windows")]
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconEvent};
+
+fn show_main_window(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
 
 pub fn create_tray(app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
     let state = app.state::<crate::state::AppState>();
@@ -19,17 +29,12 @@ pub fn create_tray(app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
 
     let app_handle = app.handle().clone();
 
-    TrayIconBuilder::with_id("main")
+    let builder = TrayIconBuilder::with_id("main")
         .icon(app.default_window_icon().unwrap().clone())
         .menu(&menu)
         .tooltip("deepNotifier")
         .on_menu_event(move |app, event| match event.id.as_ref() {
-            "show" => {
-                if let Some(window) = app.get_webview_window("main") {
-                    let _ = window.show();
-                    let _ = window.set_focus();
-                }
-            }
+            "show" => show_main_window(app),
             "dnd" => {
                 if let Some(state) = app.try_state::<crate::state::AppState>() {
                     let state = state.inner().clone();
@@ -50,7 +55,23 @@ pub fn create_tray(app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
             }
             _ => {}
         })
-        .build(app)?;
+        .on_tray_icon_event(|tray, event| {
+            #[cfg(target_os = "windows")]
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                show_main_window(tray.app_handle());
+            }
+            #[cfg(not(target_os = "windows"))]
+            let _ = (tray, event);
+        });
+    // Windows 托盘惯例：左键打开主窗口，右键弹菜单；macOS 保持左键弹菜单
+    #[cfg(target_os = "windows")]
+    let builder = builder.show_menu_on_left_click(false);
+    builder.build(app)?;
 
     Ok(())
 }
