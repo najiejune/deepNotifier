@@ -1,0 +1,174 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+
+      - name: Verify release versions
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "${GITHUB_REF_NAME}" in
+            v*) ;;
+            *)
+              echo "::error::Release tags must start with v, for example v0.2.3."
+              exit 1
+              ;;
+          esac
+
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          PACKAGE_VERSION="$(node -p "require('./package.json').version")"
+          TAURI_VERSION="$(node -p "require('./src-tauri/tauri.conf.json').version")"
+
+          if [[ "${TAG_VERSION}" != "${PACKAGE_VERSION}" ]]; then
+            echo "::error::Tag version ${TAG_VERSION} does not match package.json version ${PACKAGE_VERSION}."
+            exit 1
+          fi
+          if [[ "${TAG_VERSION}" != "${TAURI_VERSION}" ]]; then
+            echo "::error::Tag version ${TAG_VERSION} does not match tauri.conf.json version ${TAURI_VERSION}."
+            exit 1
+          fi
+
+      - name: Ensure draft release exists
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            exit 0
+          fi
+          gh release create "${GITHUB_REF_NAME}" \
+            --draft \
+            --title "deepNotifier ${GITHUB_REF_NAME}" \
+            --notes "See the assets to download and install this version."
+
+  release:
+    needs: prepare
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos-latest
+            args: --target aarch64-apple-darwin
+          - platform: macos-latest
+            args: --target x86_64-apple-darwin
+          - platform: windows-latest
+            args: ''
+          - platform: ubuntu-22.04
+            args: ''
+    runs-on: ${{ matrix.platform }}
+    env:
+      DEEPNOTIFIER_DEFAULT_CONFIG: ${{ github.workspace }}/deploy.local/client.toml
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.platform == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Install Linux system dependencies
+        if: startsWith(matrix.platform, 'ubuntu')
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libgtk-3-dev \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf
+
+      - name: Restore deployment configuration
+        shell: bash
+        env:
+          DEPLOY_LOCAL_B64: ${{ secrets.DEPLOY_LOCAL_B64 }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${DEPLOY_LOCAL_B64:-}" ]]; then
+            echo "::error::Repository secret DEPLOY_LOCAL_B64 is missing or empty."
+            exit 1
+          fi
+
+          node -e "require('fs').writeFileSync('deploy.local.tar.gz', Buffer.from(process.env.DEPLOY_LOCAL_B64, 'base64'))"
+          tar -xzf deploy.local.tar.gz
+          rm deploy.local.tar.gz
+
+          if [[ ! -f deploy.local/client.toml ]]; then
+            echo "::error::DEPLOY_LOCAL_B64 did not restore deploy.local/client.toml."
+            exit 1
+          fi
+
+      - name: Prepare updater configuration
+        id: updater
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -f deploy.local/updater.json ]]; then
+            node scripts/prepare-deployment.mjs \
+              deploy.local \
+              target/deployment/tauri-updater.json
+            echo "args=--config target/deployment/tauri-updater.json" >> "${GITHUB_OUTPUT}"
+          else
+            echo "args=" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Build and release Tauri app
+        uses: tauri-apps/tauri-action@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ github.workspace }}/deploy.local/updater-private.key
+          TAURI_SIGNING_PRIVATE_KEY_PATH: ${{ github.workspace }}/deploy.local/updater-private.key
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          uploadWorkflowArtifacts: 'true'
+          workflowArtifactNamePattern: '[name]_[version]_[platform]_[arch][ext]'
+          tagName: ${{ github.ref_name }}
+          releaseName: 'deepNotifier ${{ github.ref_name }}'
+          releaseBody: 'See the assets to download and install this version.'
+          releaseDraft: true
+          prerelease: false
+          args: ${{ steps.updater.outputs.args }} ${{ matrix.args }}
+
+  finalize:
+    needs: release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Publish release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh release edit "${GITHUB_REF_NAME}" \
+            --draft=false \
+            --latest \
+            --repo "${GITHUB_REPOSITORY}"
