@@ -264,6 +264,30 @@ npm run tauri build -- --target x86_64-pc-windows-gnu --no-bundle
 
 `x86_64-pc-windows-msvc` requires an MSVC-compatible linker and the Windows SDK. Cross-compilation can also run into dependency and packaging-tool limitations; building natively on each target platform is recommended.
 
+## Automated Release (CI)
+
+Pushing a `v*` tag triggers `.github/workflows/release.yml`, which builds on macOS (Apple Silicon + Intel), Windows, and Linux in parallel and publishes a GitHub release:
+
+```bash
+git tag v0.2.3
+git push origin v0.2.3
+```
+
+Before tagging, bump the version in `package.json`, `src-tauri/tauri.conf.json`, and `src-tauri/Cargo.toml` together — the workflow refuses to build if the tag (minus the `v` prefix) does not match `package.json` / `tauri.conf.json`. The release is created as a draft first and published only after all matrix legs succeed.
+
+**Supplying `deploy.local` to CI.** The deployment directory never enters git, so the workflow restores it from the repository secret `DEPLOY_LOCAL_B64`: the base64 of a tar.gz of the whole `deploy.local` folder (repo Settings → Secrets and variables → Actions). Generate it locally:
+
+```bash
+# Git Bash / macOS / Linux
+tar -czf - deploy.local | base64 -w0
+
+# PowerShell (tar.exe ships with Windows 10+)
+tar -czf deploy.local.tar.gz deploy.local
+[Convert]::ToBase64String([IO.File]::ReadAllBytes("$PWD\deploy.local.tar.gz"))
+```
+
+Paste the entire output as the secret value. During the build the workflow replays what `build-release.sh` does with the directory: `client.toml` is baked into the binary, and `updater.json` / `updater-private.key` enable updater endpoints and artifact signing when present. Base64 is encoding, not encryption — the confidentiality of the folder rests entirely on GitHub's secret mechanism. Regenerate the secret whenever `deploy.local` changes. If the signing key has a password, also provide it as the `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` secret (needs to be wired into the workflow `env` if not already).
+
 ## Mobile Build
 
 The project supports Tauri 2 mobile (Android / iOS). The scaffolding is generated via `npm run tauri android init` / `npm run tauri ios init` (the Android project is already generated at `src-tauri/gen/android`).
