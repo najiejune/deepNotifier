@@ -33,6 +33,15 @@ impl TodoStore {
         self.save();
     }
 
+    pub fn update(&mut self, id: &str, text: String, due_date: String) -> Option<TodoItem> {
+        let item = self.items.iter_mut().find(|item| item.id == id)?;
+        item.text = text;
+        item.due_date = due_date;
+        let updated = item.clone();
+        self.save();
+        Some(updated)
+    }
+
     pub fn toggle(&mut self, id: &str) {
         if let Some(item) = self.items.iter_mut().find(|t| t.id == id) {
             item.completed = !item.completed;
@@ -152,6 +161,26 @@ mod tests {
         let (_, changed) = store.upsert(item("todo-1", "Release v1"), false);
         assert!(!changed);
         assert!(store.items[0].completed);
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn update_changes_title_and_due_date_and_persists() {
+        let (dir, mut store) = store();
+        store.add(item("todo-1", "Release"));
+
+        let updated = store
+            .update("todo-1", "Release v2".into(), "2026-08-02".into())
+            .unwrap();
+        assert_eq!(updated.text, "Release v2");
+        assert_eq!(updated.due_date, "2026-08-02");
+        assert!(store
+            .update("missing", "Missing".into(), String::new())
+            .is_none());
+
+        let reloaded = TodoStore::new(&dir);
+        assert_eq!(reloaded.items[0].text, "Release v2");
+        assert_eq!(reloaded.items[0].due_date, "2026-08-02");
         fs::remove_dir_all(dir).ok();
     }
 

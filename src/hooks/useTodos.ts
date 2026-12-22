@@ -47,6 +47,24 @@ export function useTodos() {
     [],
   );
 
+  const update = useCallback(
+    async (
+      id: string,
+      text: string,
+      dueDate: string,
+    ): Promise<TodoItem | undefined> => {
+      try {
+        const item = await api.updateTodo(id, text, dueDate || undefined);
+        setTodos((prev) => prev.map((t) => (t.id === id ? item : t)));
+        return item;
+      } catch (e) {
+        console.warn("Failed to update todo:", e);
+        return undefined;
+      }
+    },
+    [],
+  );
+
   const toggle = useCallback(async (id: string) => {
     try {
       await api.toggleTodo(id);
@@ -99,5 +117,5 @@ export function useTodos() {
     [],
   );
 
-  return { todos, loading, add, toggle, remove, filterByDate, refetch: fetchTodos };
+  return { todos, loading, add, update, toggle, remove, filterByDate, refetch: fetchTodos };
 }

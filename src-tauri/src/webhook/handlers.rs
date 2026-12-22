@@ -750,6 +750,14 @@ fn should_store_prompt_context(payload: &Value) -> bool {
 }
 
 #[cfg(desktop)]
+async fn dispatch_cli_event(state: &AppState, event: NotificationEvent) {
+    let event_id = event.id.clone();
+    if let Err(error) = state.notification_tx.send(event).await {
+        tracing::error!(event_id = %event_id, %error, "Failed to queue CLI hook event");
+    }
+}
+
+#[cfg(desktop)]
 pub async fn cli_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -780,6 +788,7 @@ pub async fn cli_handler(
     let config = state.config.read().await;
     if !config.hook.enabled {
         drop(config);
+        warn!("CLI hook request rejected because hooks are disabled");
         return "CLI hook disabled";
     }
     let timeout_secs = config.hook.approval_timeout_secs;
@@ -792,7 +801,6 @@ pub async fn cli_handler(
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
-
     // Prompt/session events only update display context; they never notify.
     if event_type == "session_context" {
         // Kimi TurnStarted also fires for tasks and system-triggered turns.
@@ -842,7 +850,7 @@ pub async fn cli_handler(
             // Still dispatch for history / frontend panel (dispatcher suppresses sound etc.)
             let event = custom::parse_custom_event(&payload, "title", "body", "Info");
             info!("CLI hook pretooluse: approval={}", approval_id);
-            let _ = state.notification_tx.send(event).await;
+            dispatch_cli_event(&state, event).await;
         }
         "posttooluse" => {
             let approval_id = payload
@@ -879,13 +887,13 @@ pub async fn cli_handler(
             );
 
             let event = custom::parse_custom_event(&payload, "title", "body", "Info");
-            let _ = state.notification_tx.send(event).await;
+            dispatch_cli_event(&state, event).await;
         }
         _ => {
             // stop / notification / etc. — dispatch normally
             let event = custom::parse_custom_event(&payload, "title", "body", "Info");
             info!("CLI hook {}: {}", event_type, event.title);
-            let _ = state.notification_tx.send(event).await;
+            dispatch_cli_event(&state, event).await;
         }
     }
 

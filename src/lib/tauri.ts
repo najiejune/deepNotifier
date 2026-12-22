@@ -51,6 +51,8 @@ export const api = {
   getTodos: () => invoke<TodoItem[]>("get_todos"),
   addTodo: (text: string, dueDate?: string) =>
     invoke<TodoItem>("add_todo", { text, dueDate }),
+  updateTodo: (id: string, text: string, dueDate?: string) =>
+    invoke<TodoItem>("update_todo", { id, text, dueDate }),
   toggleTodo: (id: string) => invoke<void>("toggle_todo", { id }),
   deleteTodo: (id: string) => invoke<void>("delete_todo", { id }),
   importPomodoroCounts: (counts: Record<string, number>) =>

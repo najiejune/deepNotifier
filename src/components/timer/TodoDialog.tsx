@@ -65,7 +65,6 @@ export function TodoDialog({
             value={text}
             onChange={(e) => setText(e.target.value)}
             onKeyDown={(e) => e.key === "Enter" && handleSave()}
-            disabled={isEdit}
             autoFocus
           />
 

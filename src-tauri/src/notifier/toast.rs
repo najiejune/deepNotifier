@@ -358,15 +358,21 @@ fn broadcast(app_handle: &tauri::AppHandle, snapshot: &ToastSnapshot) {
         return;
     };
     if detail_is_open() {
-        let _ = window.emit("toast-state", snapshot);
+        if let Err(error) = window.emit("toast-state", snapshot) {
+            tracing::warn!(%error, "Failed to emit toast state while detail is open");
+        }
         return;
     }
     let count = snapshot.toasts.len();
     if count > 0 {
         place_bottom_right(&window, &snapshot.toasts);
-        let _ = window.show();
+        if let Err(error) = window.show() {
+            tracing::error!(%error, "Failed to show toast window");
+        }
     }
-    let _ = window.emit("toast-state", snapshot);
+    if let Err(error) = window.emit("toast-state", snapshot) {
+        tracing::warn!(%error, count, "Failed to emit toast state");
+    }
     if count == 0 {
         crate::notifier::marquee::park_marquee_window(&window);
     }
@@ -426,6 +432,7 @@ fn enqueue_with_event(
     durations: ToastDurations,
     event: Option<NotificationEvent>,
 ) {
+    let event_id = event.as_ref().map(|event| event.id.clone());
     let snapshot = {
         let mut q = queue_lock().lock().unwrap();
         q.opacity = opacity;
@@ -440,11 +447,14 @@ fn enqueue_with_event(
             None,
         );
         tracing::info!(
-            "Toast enqueue [{:?}]: '{}', visible={}, pending={}",
-            severity,
+            toast_id = q.next_id,
+            ?event_id,
+            ?severity,
             title,
-            q.visible.len(),
-            q.pending.len()
+            ?dwell,
+            visible = q.visible.len(),
+            pending = q.pending.len(),
+            "Toast enqueue"
         );
         q.snapshot()
     };
@@ -494,6 +504,14 @@ fn dismiss_and_broadcast(app_handle: &tauri::AppHandle, id: u64) -> Option<Toast
         let removed = q.dismiss_item(id);
         (removed, q.snapshot())
     };
+    tracing::info!(
+        toast_id = id,
+        removed = removed.is_some(),
+        event_id = ?removed.as_ref().and_then(|item| item.event.as_ref().map(|event| event.id.as_str())),
+        remaining = snapshot.toasts.len(),
+        detail_open = detail_is_open(),
+        "Toast dismissed"
+    );
     if removed.is_some() {
         broadcast(app_handle, &snapshot);
     }
@@ -534,6 +552,7 @@ fn place_notification_detail_with_height(window: &tauri::WebviewWindow, height: 
         .flatten()
         .or_else(|| window.current_monitor().ok().flatten())
     else {
+        tracing::warn!("No monitor geometry for notification detail placement");
         return;
     };
     let scale = monitor.scale_factor();
@@ -547,27 +566,48 @@ fn place_notification_detail_with_height(window: &tauri::WebviewWindow, height: 
 #[tauri::command]
 pub fn notification_detail_resize(window: tauri::WebviewWindow, height: f64) {
     if window.label() != "toast" || !height.is_finite() {
+        tracing::warn!(
+            window = window.label(),
+            height,
+            "Rejected notification detail resize"
+        );
         return;
     }
-    place_notification_detail_with_height(
-        &window,
-        height.clamp(DETAIL_MIN_HEIGHT_LOGICAL, DETAIL_MAX_HEIGHT_LOGICAL),
-    );
-    let _ = window.show();
-    let _ = window.set_focus();
-    let _ = window.emit("notification-detail-ready", ());
+    let clamped = height.clamp(DETAIL_MIN_HEIGHT_LOGICAL, DETAIL_MAX_HEIGHT_LOGICAL);
+    place_notification_detail_with_height(&window, clamped);
+    if let Err(error) = window.show() {
+        tracing::error!(%error, "Failed to show notification detail window");
+    }
+    if let Err(error) = window.set_focus() {
+        tracing::warn!(%error, "Failed to focus notification detail window");
+    }
+    if let Err(error) = window.emit("notification-detail-ready", ()) {
+        tracing::warn!(%error, "Failed to emit notification detail ready");
+    }
 }
 
 #[tauri::command]
 pub fn notification_detail_close(app_handle: tauri::AppHandle) {
+    let previous_event_id = DETAIL_EVENT.get().and_then(|lock| {
+        lock.read()
+            .ok()
+            .and_then(|event| event.as_ref().map(|event| event.id.clone()))
+    });
     if let Some(lock) = DETAIL_EVENT.get() {
         if let Ok(mut current) = lock.write() {
             *current = None;
         }
     }
+    tracing::info!(?previous_event_id, "Notification detail close requested");
     if let Some(window) = app_handle.get_webview_window("toast") {
-        let _ = window.set_focusable(false);
-        let _ = window.emit("notification-detail-closed", ());
+        if let Err(error) = window.set_focusable(false) {
+            tracing::warn!(%error, "Failed to make toast window unfocusable");
+        }
+        if let Err(error) = window.emit("notification-detail-closed", ()) {
+            tracing::warn!(%error, "Failed to emit notification detail closed");
+        }
+    } else {
+        tracing::warn!("Toast window not found while closing notification detail");
     }
     let (snapshot, has_work) = {
         let queue = queue_lock().lock().unwrap();
@@ -584,14 +624,17 @@ fn open_notification_detail(app_handle: &tauri::AppHandle, event: &NotificationE
     if let Ok(mut current) = lock.write() {
         *current = Some(event.clone());
     }
+    tracing::info!(event_id = %event.id, "Notification detail state opened");
 
     let Some(window) = app_handle.get_webview_window("toast") else {
-        tracing::warn!("Toast window not found, cannot show notification detail");
+        tracing::warn!(event_id = %event.id, "Toast window not found, cannot show notification detail");
         return;
     };
-    let _ = window.set_focusable(true);
+    if let Err(error) = window.set_focusable(true) {
+        tracing::warn!(%error, "Failed to make notification detail focusable");
+    }
     if let Err(error) = window.emit("notification-detail", event) {
-        tracing::warn!("Failed to show notification detail: {error}");
+        tracing::warn!(event_id = %event.id, %error, "Failed to show notification detail");
     }
 }
 
@@ -621,16 +664,11 @@ pub fn toast_keepalive(id: u64) {
 }
 
 #[tauri::command]
-pub fn get_toast_state(window: tauri::WebviewWindow) -> Option<ToastSnapshot> {
+pub fn get_toast_state(_window: tauri::WebviewWindow) -> Option<ToastSnapshot> {
     let state = LAST_STATE
         .get()
         .and_then(|l| l.read().ok())
         .and_then(|g| g.clone());
-    tracing::info!(
-        "Toast state pulled by '{}': has_state={}",
-        window.label(),
-        state.is_some()
-    );
     state
 }
 
@@ -709,6 +747,8 @@ fn ensure_scheduler(app_handle: &tauri::AppHandle) {
                 if should_park_idle(detail_is_open(), has_work) {
                     if let Some(window) = handle.get_webview_window("toast") {
                         crate::notifier::marquee::park_marquee_window(&window);
+                    } else {
+                        tracing::warn!("Toast window not found during idle parking");
                     }
                     clear_snapshot();
                 }
@@ -752,7 +792,10 @@ fn place_bottom_right(window: &tauri::WebviewWindow, toasts: &[ToastItemView]) {
         .flatten()
         .or_else(|| window.current_monitor().ok().flatten());
     let Some(mon) = mon else {
-        tracing::warn!("No monitor geometry for toast placement");
+        tracing::warn!(
+            count = toasts.len(),
+            "No monitor geometry for toast placement"
+        );
         return;
     };
     let scale = mon.scale_factor();

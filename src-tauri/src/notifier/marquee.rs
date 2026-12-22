@@ -1,7 +1,7 @@
 use crate::config::schema::{MarqueeConfig, MarqueePosition};
 use crate::notifier::dispatcher::Severity;
 use serde::Serialize;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
@@ -448,6 +448,47 @@ pub fn park_all(app_handle: &tauri::AppHandle) {
     }
 }
 
+static GEOMETRY_REQUESTS: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
+
+fn geometry_requests() -> &'static Mutex<HashMap<String, u64>> {
+    GEOMETRY_REQUESTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn next_geometry_generation(label: &str) -> u64 {
+    let mut requests = geometry_requests().lock().unwrap();
+    let generation = requests.get(label).copied().unwrap_or(0).wrapping_add(1);
+    requests.insert(label.to_string(), generation);
+    generation
+}
+
+fn begin_geometry_request(window: &tauri::WebviewWindow) -> (String, u64) {
+    let label = window.label().to_string();
+    let generation = next_geometry_generation(&label);
+    (label, generation)
+}
+
+fn apply_geometry_request(
+    window: &tauri::WebviewWindow,
+    label: &str,
+    generation: u64,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+) -> bool {
+    let requests = geometry_requests().lock().unwrap();
+    if requests.get(label).copied() != Some(generation) {
+        return false;
+    }
+    let _ = window.set_size(PhysicalSize::new(width.max(1), height.max(1)));
+    let _ = window.set_position(PhysicalPosition::new(x, y));
+    true
+}
+
+fn geometry_request_is_current(label: &str, generation: u64) -> bool {
+    geometry_requests().lock().unwrap().get(label).copied() == Some(generation)
+}
+
 /// Force a window's *client area* (the webview) to exactly cover the given
 /// physical rect. Two platform quirks are compensated:
 ///
@@ -467,20 +508,39 @@ pub fn park_all(app_handle: &tauri::AppHandle) {
 ///
 /// Corrections run in an async retry loop (250ms apart) because SetWindowPos
 /// results are not observable synchronously; the pass that measures
-/// everything already on target ends the loop.
+/// everything already on target ends the loop. Each window accepts only its
+/// latest request, so an older retry loop cannot overwrite a newer layout.
 pub(crate) fn force_geometry(window: &tauri::WebviewWindow, x: i32, y: i32, w: u32, h: u32) {
     let win = window.clone();
+    let (label, generation) = begin_geometry_request(window);
     tauri::async_runtime::spawn(async move {
         let (mut req_x, mut req_y) = (x, y);
         let (mut req_w, mut req_h) = (w as i32, h as i32);
         for attempt in 0..6 {
-            let _ = win.set_size(PhysicalSize::new(req_w.max(1) as u32, req_h.max(1) as u32));
-            let _ = win.set_position(PhysicalPosition::new(req_x, req_y));
+            if !apply_geometry_request(
+                &win,
+                &label,
+                generation,
+                req_x,
+                req_y,
+                req_w.max(1) as u32,
+                req_h.max(1) as u32,
+            ) {
+                tracing::info!(window = %label, generation, "Geometry correction superseded");
+                return;
+            }
             tokio::time::sleep(tokio::time::Duration::from_millis(250)).await;
+            if !geometry_request_is_current(&label, generation) {
+                tracing::info!(window = %label, generation, "Geometry correction superseded");
+                return;
+            }
             let (Ok(p), Ok(outer), Ok(inner)) =
                 (win.outer_position(), win.outer_size(), win.inner_size())
             else {
-                break;
+                if geometry_request_is_current(&label, generation) {
+                    tracing::warn!(window = %label, generation, "Failed to measure window geometry");
+                }
+                return;
             };
             // Invisible side borders (symmetric); top border is 0 on
             // undecorated windows (the height slack sits at the bottom).
@@ -498,7 +558,7 @@ pub(crate) fn force_geometry(window: &tauri::WebviewWindow, x: i32, y: i32, w: u
             req_y += ey;
             req_w += ew;
             req_h += eh;
-            if attempt == 5 {
+            if attempt == 5 && geometry_request_is_current(&label, generation) {
                 tracing::warn!(
                     "Marquee '{}' geometry off: got pos ({}, {}) inner {}x{}, \
                      want client at ({}, {}) {}x{}",
@@ -627,5 +687,16 @@ mod tests {
         assert_eq!(cfg.track_count(), 1);
         cfg.tracks = 9;
         assert_eq!(cfg.track_count(), 3);
+    }
+
+    #[test]
+    fn latest_geometry_request_supersedes_previous() {
+        let label = "geometry-request-test";
+        let first = next_geometry_generation(label);
+        assert!(geometry_request_is_current(label, first));
+
+        let second = next_geometry_generation(label);
+        assert!(!geometry_request_is_current(label, first));
+        assert!(geometry_request_is_current(label, second));
     }
 }

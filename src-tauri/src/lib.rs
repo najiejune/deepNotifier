@@ -26,6 +26,111 @@ mod webhook;
 use state::AppState;
 
 #[cfg(desktop)]
+#[derive(Clone)]
+struct LogMakeWriter {
+    file: Arc<std::sync::Mutex<std::fs::File>>,
+}
+
+#[cfg(desktop)]
+struct LogWriter {
+    file: Arc<std::sync::Mutex<std::fs::File>>,
+}
+
+#[cfg(desktop)]
+impl std::io::Write for LogWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let mut file = self.file.lock().unwrap_or_else(|error| error.into_inner());
+        std::io::Write::write_all(&mut *file, buf)?;
+        drop(file);
+        std::io::Write::write_all(&mut std::io::stdout(), buf).ok();
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        let mut file = self.file.lock().unwrap_or_else(|error| error.into_inner());
+        std::io::Write::flush(&mut *file)?;
+        drop(file);
+        std::io::Write::flush(&mut std::io::stdout()).ok();
+        Ok(())
+    }
+}
+
+#[cfg(desktop)]
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogMakeWriter {
+    type Writer = LogWriter;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        LogWriter {
+            file: self.file.clone(),
+        }
+    }
+}
+
+#[cfg(desktop)]
+fn init_logging(identifier: &str) {
+    let Some(data_dir) = dirs::data_local_dir() else {
+        eprintln!("Cannot resolve the local application data directory; logging to stdout only");
+        tracing_subscriber::fmt::init();
+        return;
+    };
+    let log_dir = data_dir.join(identifier).join("logs");
+    if let Err(error) = std::fs::create_dir_all(&log_dir) {
+        eprintln!(
+            "Cannot create log directory '{}': {error}; logging to stdout only",
+            log_dir.display()
+        );
+        tracing_subscriber::fmt::init();
+        return;
+    }
+
+    let current = log_dir.join("deep-notifier.log");
+    let previous = log_dir.join("deep-notifier.previous.log");
+    if current.exists() {
+        match std::fs::remove_file(&previous) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => eprintln!(
+                "Cannot remove previous log '{}': {error}",
+                previous.display()
+            ),
+        }
+        if let Err(error) = std::fs::rename(&current, &previous) {
+            eprintln!(
+                "Cannot rotate log '{}' to '{}': {error}; appending to the current log",
+                current.display(),
+                previous.display()
+            );
+        }
+    }
+
+    let file = match std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&current)
+    {
+        Ok(file) => file,
+        Err(error) => {
+            eprintln!(
+                "Cannot open log file '{}': {error}; logging to stdout only",
+                current.display()
+            );
+            tracing_subscriber::fmt::init();
+            return;
+        }
+    };
+    let writer = LogMakeWriter {
+        file: Arc::new(std::sync::Mutex::new(file)),
+    };
+    tracing_subscriber::fmt().with_writer(writer).init();
+    tracing::info!(path = %current.display(), "File logging initialized");
+}
+
+#[cfg(not(desktop))]
+fn init_logging() {
+    tracing_subscriber::fmt::init();
+}
+
+#[cfg(desktop)]
 pub use hook::uninstall::run_cli as uninstall_hooks_cli;
 #[cfg(desktop)]
 pub use mobile::cli::prepare_args as prepare_server_cli;
@@ -147,7 +252,9 @@ fn setup_notification_windows(app: &tauri::AppHandle) {
     {
         Ok(win) => {
             notifier::toast::strip_window_frame(&win);
-            let _ = win.show();
+            if let Err(error) = win.show() {
+                tracing::error!(%error, "Failed to show toast window during initialization");
+            }
             notifier::marquee::park_marquee_window(&win);
             tracing::info!("Created toast window");
         }
@@ -224,12 +331,14 @@ fn setup_desktop(app: &mut tauri::App, state: &AppState) -> Result<(), Box<dyn s
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    // Initialize tracing for debug output
-    tracing_subscriber::fmt::init();
+    let context = tauri::generate_context!();
+    #[cfg(desktop)]
+    init_logging(&context.config().identifier);
+    #[cfg(not(desktop))]
+    init_logging();
 
     #[cfg_attr(not(desktop), allow(unused_mut))]
     let mut builder = tauri::Builder::default();
-    let context = tauri::generate_context!();
     #[cfg(desktop)]
     {
         builder = builder
@@ -447,6 +556,7 @@ pub fn run() {
                     notifier::toast::toast_preview,
                     commands::todo_cmds::get_todos,
                     commands::todo_cmds::add_todo,
+                    commands::todo_cmds::update_todo,
                     commands::todo_cmds::toggle_todo,
                     commands::todo_cmds::delete_todo,
                     commands::todo_cmds::import_pomodoro_counts,
@@ -498,6 +608,7 @@ pub fn run() {
                     commands::dnd_cmds::get_dnd_status,
                     commands::todo_cmds::get_todos,
                     commands::todo_cmds::add_todo,
+                    commands::todo_cmds::update_todo,
                     commands::todo_cmds::toggle_todo,
                     commands::todo_cmds::delete_todo,
                     commands::tts_cmds::preview_tts,

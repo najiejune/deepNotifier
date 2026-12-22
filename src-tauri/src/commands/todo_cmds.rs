@@ -28,6 +28,21 @@ pub async fn add_todo(
 }
 
 #[tauri::command]
+pub async fn update_todo(
+    state: State<'_, AppState>,
+    id: String,
+    text: String,
+    due_date: Option<String>,
+) -> Result<TodoItem, String> {
+    state
+        .todo_store
+        .write()
+        .await
+        .update(&id, text, due_date.unwrap_or_default())
+        .ok_or_else(|| format!("Todo not found: {id}"))
+}
+
+#[tauri::command]
 pub async fn toggle_todo(state: State<'_, AppState>, id: String) -> Result<(), String> {
     state.todo_store.write().await.toggle(&id);
     Ok(())

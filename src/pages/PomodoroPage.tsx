@@ -25,7 +25,7 @@ function formatTime(secs: number) {
 export function PomodoroPage() {
   const t = useI18n();
   const timer = useTimer();
-  const { todos, add, toggle, remove, filterByDate } = useTodos();
+  const { todos, add, update, toggle, remove, filterByDate } = useTodos();
   const { config: globalConfig } = useConfig();
   const { setConfig, removeConfig, getConfig } = useTodoTimerConfigs();
 
@@ -73,6 +73,8 @@ export function PomodoroPage() {
     timerCfg: TodoTimerConfig,
   ) => {
     if (dialog?.type === "edit") {
+      const item = await update(dialog.taskId, text, dueDate);
+      if (!item) return;
       setConfig(dialog.taskId, timerCfg);
       setDialog(null);
     } else {

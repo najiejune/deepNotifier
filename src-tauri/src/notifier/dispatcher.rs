@@ -154,15 +154,26 @@ pub fn start(app_handle: tauri::AppHandle, state: crate::state::AppState) {
                     );
                 }
 
-                tracing::info!("Dispatching notification: '{}', DND={}", event.title, dnd);
+                tracing::info!(
+                    event_id = %event.id,
+                    event_type = %event.event_type,
+                    title = %event.title,
+                    dnd,
+                    "Dispatching notification"
+                );
 
                 if event.was_handled() || event.is_expired_at(chrono::Local::now()) {
-                    tracing::info!("Suppressing handled or expired notification: {}", event.id);
+                    tracing::info!(
+                        event_id = %event.id,
+                        was_handled = event.was_handled(),
+                        expired = event.is_expired_at(chrono::Local::now()),
+                        "Suppressing handled or expired notification"
+                    );
                     continue;
                 }
 
                 if dnd {
-                    tracing::info!("DND active, suppressing all notifications: {}", event.title);
+                    tracing::info!(event_id = %event.id, "DND active, suppressing notification effects");
                     continue;
                 }
 
@@ -223,7 +234,6 @@ pub fn start(app_handle: tauri::AppHandle, state: crate::state::AppState) {
                     }
 
                     let channels = notification_channels(&cfg, &event.source, &event.event_type);
-
                     if channels.sound {
                         crate::notifier::sound::play(
                             &channels.sound_file,
