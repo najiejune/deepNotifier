@@ -2,6 +2,8 @@
 
 本协议是 deepNotifier 桌面端、移动端客户端与告警服务端之间的对接契约。客户端业务操作统一使用 **WSS（TLS 加密的 WebSocket）**，不再交替调用客户端 HTTPS 接口。服务端由独立程序实现；本仓库包含客户端、共享 Rust 类型和 demo 参考实现。类型定义见 `crates/dn-core/src/protocol.rs` 与 `models.rs`。
 
+**兼容性说明**：本次 v1 修订调整了认证协议。新注册只实现账密认证和可过期的 `ws_token`，不再支持早期 v1 的 `token` 认证、`api_token` 或 `api_token_rotation`。旧服务端若仍下发 `method: "token"`，不属于本修订的兼容范围；如需连接这种服务端，必须实现独立的旧协议路径，不能在新流程中复用 `api_token`。已有设备使用旧 `ws_token` 的重连兼容规则见第 4.1 节。
+
 ## 1. 约定与通道
 
 - 所有 WSS JSON 消息包含数值字段 `"v": 1`；厂商数据消息中的值按通道要求编码，见第 9 节。
@@ -17,9 +19,9 @@
 
 | 字段 | 所属 | 用途 |
 |------|------|------|
-| `api_token` | 用户 | 证明用户身份，用于认证和设备注册；可由账密换取 |
 | `device_id` | 设备 | 服务端生成的全局唯一设备标识，不是秘密 |
-| `ws_token` | 设备 | 后续断线重连时证明设备身份 |
+| `ws_token` | 设备 | 唯一的设备会话凭证，可过期、轮换和吊销，用于断线重连 |
+| `ws_token_expires_at` | 设备 | 当前 `ws_token` 的 RFC 3339 到期时间 |
 | `push_token` | 设备与推送厂商 | FCM 或国内厂商推送地址，不是 WebSocket 认证凭证 |
 | `push_provider` | 设备 | `firebase`、`huawei`、`honor`、`xiaomi`、`oppo`、`vivo`、`meizu` |
 | `event.id` | 通知事件 | 全局唯一，WS、补拉和系统 Push 的去重依据 |
@@ -33,27 +35,12 @@
 客户端建立不带 Token 的 WSS 连接。服务端必须先发送：
 
 ```json
-{ "v": 1, "type": "auth_required", "method": "token" }
 { "v": 1, "type": "auth_required", "method": "basic" }
 ```
 
-此连接暂时不能接收业务通知。`reason` 只用于已有凭证失效后的重新认证，可取 `token_expired`、`token_revoked`、`unauthorized`；首次接入省略。
+此连接暂时不能接收业务通知。`reason` 只用于已有设备凭证失效后的重新认证，可取 `token_expired`、`token_revoked`、`unauthorized`；首次接入省略。新流程不接受 `method: "token"`。
 
-### 3.2 在同一条 WSS 上认证
-
-Token 认证：
-
-```json
-{
-  "v": 1,
-  "type": "authenticate",
-  "request_id": "req-auth-1",
-  "method": "token",
-  "api_token": "dnp_..."
-}
-```
-
-账密认证：
+### 3.2 在同一条 WSS 上完成账密认证
 
 ```json
 {
@@ -72,14 +59,13 @@ Token 认证：
 {
   "v": 1,
   "type": "authenticated",
-  "request_id": "req-auth-1",
-  "api_token": "dnp_..."
+  "request_id": "req-auth-1"
 }
 ```
 
-Token 认证可省略响应中的 `api_token`。账密认证必须返回新取得的 `api_token`，密码只用于本次认证，客户端不保存密码。
+账号密码只用于首次注册设备和 `ws_token` 失效后的重新认证。密码只用于本次认证，客户端不保存密码，响应不返回任何用户级 Token。
 
-### 3.3 在同一条 WSS 上注册设备
+### 3.3 在同一条已认证 WSS 上注册或恢复设备
 
 ```json
 {
@@ -93,7 +79,9 @@ Token 认证可省略响应中的 `api_token`。账密认证必须返回新取�
 }
 ```
 
-PC 可省略 `push_provider` 和 `push_token`。推送 Token 尚未就绪时可省略，待取得后补报。
+只有刚通过账密认证的 WSS 连接才能发送 `register_device`。使用 `?token=<ws_token>` 建立的设备连接、旧 Token 或 `device_id` 本身都不能注册新设备。PC 可省略 `push_provider` 和 `push_token`，推送 Token 尚未就绪时可省略，待取得后补报。
+
+重新认证时可额外携带原 `device_id` 作为恢复提示。服务端只有在本次账密认证通过后才能为该设备重新签发 `ws_token`，不得只凭 `device_id` 恢复。如果实现选择创建设备新记录，必须替换或标记原记录，避免每次认证都无限新增设备。
 
 成功响应：
 
@@ -104,31 +92,34 @@ PC 可省略 `push_provider` 和 `push_token`。推送 Token 尚未就绪时可�
   "request_id": "req-register-1",
   "device_id": "dev_550e8400-e29b-41d4-a716-446655440000",
   "ws_token": "wst_...",
+  "ws_token_expires_at": "2026-12-28T18:00:00+08:00",
   "user": { "username": "alice", "display_name": "Alice" }
 }
 ```
 
-`user` 可省略。注册成功后，服务端直接认证并绑定**当前连接**，随后进入正常 `hello` 流程；客户端无需关闭后重连。`ws_token` 保存给后续重连使用。
+`user` 可省略。客户端必须校验设备 ID、Token 非空，且到期时间是合法的未来 RFC 3339 时间，然后持久化这三个设备字段。注册成功后，服务端直接认证并绑定**当前连接**，随后进入正常 `hello` 流程；客户端无需关闭后重连。
 
-### 3.4 API Token 定期轮换
+### 3.4 ws_token 定期轮换
 
-为避免长期使用的 `api_token` 到期后必须重新认证，支持 `api_token_rotation` capability 的双方可以在已绑定连接上定期轮换用户级 Token。该能力只作用于 `api_token`，不会改变 `device_id`、`ws_token` 或当前连接。
+`ws_token` 是唯一的设备会话凭证。服务端在当前 Token 到期前主动轮换，客户端不自行猜测轮换周期，也不需要 capability 协商。
 
-1. 双方在 `hello.capabilities` 中声明 `api_token_rotation`，只有交集包含该能力时才启用。
-2. 服务端在旧 Token 到期前主动发送 `api_token_rotated`。轮换周期由服务端决定，客户端不需要定时猜测。
-3. 新 Token 签发后立即有效，旧 Token 在 `old_token_grace_seconds` 指定的宽限期内继续有效，用于处理并发请求和短暂断线。
-4. 客户端校验消息并**先持久化新 Token，再发送 ACK**。不得在日志中记录 Token。
-5. 服务端收到 ACK 后完成本次轮换记录。宽限期结束后，旧 Token 必须失效。
+1. 服务端通过当前已认证 WSS 发送 `ws_token_rotated`，新 Token 立即有效。
+2. 客户端校验 `ws_token`、`rotation_id` 非空，`expires_at` 是合法的未来 RFC 3339 时间。
+3. 客户端必须**先成功持久化新 Token 和到期时间，再发送 ACK**。非法、过期或持久化失败的消息不得覆盖本地凭证，也不得 ACK。
+4. `rotation_id` 是本次轮换的唯一标识。重复消息保持幂等，可以重复 ACK；ACK 不携带 Token。
+5. 旧 Token 只在 `old_token_grace_seconds` 指定的宽限期内有效，且不能超过原到期时间；宽限期结束后必须失效。
+6. 服务端以 ACK 确认客户端已保存。如果 ACK 丢失或客户端在未完成轮换时重连，服务端必须重发同一轮换消息；不得因未收到 ACK 而无限签发不同 Token。
+7. 日志和错误消息不得包含明文 Token。
 
 服务端推送示例：
 
 ```json
 {
   "v": 1,
-  "type": "api_token_rotated",
+  "type": "ws_token_rotated",
   "rotation_id": "rot_550e8400-e29b-41d4-a716-446655440000",
-  "api_token": "dnp_new...",
-  "expires_at": "2026-12-18T18:00:00+08:00",
+  "ws_token": "wst_new...",
+  "expires_at": "2026-12-28T18:00:00+08:00",
   "old_token_grace_seconds": 30
 }
 ```
@@ -136,12 +127,10 @@ PC 可省略 `push_provider` 和 `push_token`。推送 Token 尚未就绪时可�
 客户端确认：
 
 ```json
-{ "v": 1, "type": "api_token_rotation_ack", "rotation_id": "rot_550e8400-e29b-41d4-a716-446655440000" }
+{ "v": 1, "type": "ws_token_rotation_ack", "rotation_id": "rot_550e8400-e29b-41d4-a716-446655440000" }
 ```
 
-`rotation_id` 是本次轮换的唯一标识，ACK 不携带新 Token。重复轮换消息应保持幂等并可重复 ACK。`expires_at` 是新 Token 的 RFC 3339 到期时间；空 Token、空轮换 ID、非法时间或已经过期的 Token 不得替换本地凭证，也不得 ACK。下次认证或重新注册时使用最新保存的 `api_token`。
-
-不支持该 capability 的旧客户端或旧服务端继续使用原有到期重认证流程，不需要断开连接。该扩展向后兼容，协议版本仍为 v1。
+早期 v1 的 `api_token_rotated` 和 `api_token_rotation_ack` 已移除，不能与 `ws_token` 轮换并行使用。
 
 ## 4. 重连、心跳与补拉
 
@@ -153,6 +142,10 @@ PC 可省略 `push_provider` 和 `push_token`。推送 Token 尚未就绪时可�
 wss://<server>/api/v1/ws?token=<ws_token>
 ```
 
+本地保存的 `ws_token_expires_at` 只是平台签发的元数据，客户端不得用它自行判定凭据失效。缺少该字段的旧配置、非法时间或本地看来已过期的时间，都必须先尝试重连；只有平台通过握手 401/403、`unauthorized`、带失效原因的 `auth_required` 或吊销消息明确拒绝后，客户端才能清除凭据并停止重连。普通网络错误不属于认证失效。
+
+旧版本签发且服务端记录中没有到期时间的 `ws_token` 可以继续按兼容路径重连，但仍不能用于设备注册。新服务端接受这种旧 Token 后应立即发送 `ws_token_rotated`，将其迁移为限时 Token，并为旧 Token 保留正常宽限期。尚未支持轮换的旧服务端可以继续使用旧重连流程；该兼容例外只适用于已有设备，新注册和新签发 Token 必须遵循第 3 节。
+
 服务端验证后先发送 `hello`：
 
 ```json
@@ -161,7 +154,7 @@ wss://<server>/api/v1/ws?token=<ws_token>
   "type": "hello",
   "server_time": "2026-12-10T12:00:00+08:00",
   "missed_events": 2,
-  "capabilities": ["notification_feedback", "backfill_state", "expiration", "api_token_rotation"]
+  "capabilities": ["notification_feedback", "backfill_state", "expiration"]
 }
 ```
 
@@ -173,7 +166,7 @@ wss://<server>/api/v1/ws?token=<ws_token>
   "type": "hello",
   "platform": "windows",
   "app_version": "X.Y.Z",
-  "capabilities": ["notification_feedback", "backfill_state", "expiration", "api_token_rotation"]
+  "capabilities": ["notification_feedback", "backfill_state", "expiration"]
 }
 ```
 
@@ -222,7 +215,7 @@ wss://<server>/api/v1/ws?token=<ws_token>
 
 ## 5. 实时通知与回执
 
-通知的 `type`、`title`、`tag`、`tags`、`description`、`body`、`url` 展示字段全部可选，详见使用手册[通知展示字段协议](user-guide.zh-CN.md#通知展示字段协议)。
+通知的 `type`、`title`、`tag`、`tags`、`description`、`body`、`url` 展示字段全部可选，详见使用手册[通知展示字段协议](user-guide.zh-CN.md#通知展示字段协议)。桌面端通知处理还可使用可选的 `project`、`handling_prompt` 和 `handling_state`，完整定义见使用手册的 [NotificationEvent 完整字段](user-guide.zh-CN.md#1-notificationevent-完整字段)。
 
 服务端通过已绑定设备的 WSS 下发：
 
@@ -243,6 +236,13 @@ wss://<server>/api/v1/ws?token=<ws_token>
     "severity": "Info",
     "timestamp": "2026-12-10T12:00:00+08:00",
     "url": "https://github.com/org/repo/pull/42",
+    "project": {
+      "name": "repo",
+      "source_id": "org/repo",
+      "path": null
+    },
+    "handling_prompt": "请检查 PR #42，定位并处理需要修改的问题。",
+    "handling_state": null,
     "raw_payload": null,
     "pid": null,
     "expires_at": null,
@@ -261,6 +261,10 @@ wss://<server>/api/v1/ws?token=<ws_token>
 `severity` 为 `Info`、`Warning`、`Critical`。WS 通道的 `raw_payload` 恒为 `null`。
 
 `tag` 是向后兼容的单标签字段，`tags` 是可选的完整多标签数组。新客户端按 `tag` 后接 `tags` 的顺序展示，去除空字符串并去重；旧客户端会忽略 `tags`，仍只显示 `tag`。新服务端建议同时写入第一个 `tag` 和完整 `tags`，以兼顾新旧客户端。该扩展不改变协议版本。
+
+`project` 是可选对象，包含 `name`、`source_id`、`path` 三个可选字符串。`source_id` 是来源侧稳定的项目或仓库标识，优先用于规则匹配和本地目录映射；`name` 是项目名；`path` 是通知源提供的本地项目目录。`handling_prompt` 是可选的处理提示词，优先于规则中的提示词模板。客户端只展示并允许用户复制提示词，不会通过协议自动发送给 CLI。
+
+`handling_state` 是客户端本地处理历史，包含 `opened_at`、`cli_id`、`project_path`，在操作系统接受新 CLI 启动请求后写入。它只记录上次发起打开的时间，不表示 CLI 仍在运行或问题已解决，也不会阻止再次打开；通知源通常应省略该字段。`project`、`handling_prompt`、`handling_state` 都是向后兼容的可选扩展，协议版本仍为 v1。
 
 `expires_at` 到期后，事件仍入库和同步待办，但不再弹窗、发声、滚动字幕或生成系统提醒。`device_state` 主要由补拉使用；当前设备已有 `opened_at` 或 `closed_at` 时仍入库，但不再强提醒。
 
@@ -349,7 +353,7 @@ FCM 或厂商 Token 轮换后，客户端在可用的已认证 WSS 上补报：
 { "v": 1, "type": "device_revoked", "reason": "deleted" }
 ```
 
-客户端清除该设备的 `device_id` 和 `ws_token`，停止自动重连；即使 `api_token` 仍有效，也不得未经用户确认自动注册。
+客户端清除该设备的 `device_id`、`ws_token` 和到期状态，停止自动重连；不得未经用户账密认证自动注册。
 
 吊销用户凭证：
 
@@ -357,9 +361,11 @@ FCM 或厂商 Token 轮换后，客户端在可用的已认证 WSS 上补报：
 { "v": 1, "type": "credentials_revoked", "reason": "token_revoked" }
 ```
 
-客户端清除受影响凭证、停止自动重连并要求用户重新认证。如果因凭证泄露或要求所有设备退出而吊销 `api_token`，服务端应同时吊销由其签发的所有 `ws_token`，并逐条关闭对应连接。
+客户端清除设备凭证、停止自动重连并要求用户重新进行账密认证。如果因凭证泄露或要求所有设备退出而吊销用户会话，服务端必须同时吊销该用户的所有 `ws_token`，并逐条关闭对应连接。“退出所有设备”通过这一服务端全量吊销操作实现。
 
 客户端离线时，后续握手和业务请求仍必须被拒绝。不得只依赖吊销消息或停止心跳。
+
+客户端收到握手 401/403、`error.code=unauthorized` 或带失效原因的 `auth_required` 时，同样清除本地 `device_id`、`ws_token` 和到期状态，停止自动重连并提示用户重新输入账密。认证成功后才能注册或恢复设备，绝不允许自动创建新设备。
 
 ## 8. 统一错误
 
@@ -428,23 +434,19 @@ sequenceDiagram
     participant Push as FCM / 国内厂商推送平台
 
     App->>Server: 配置 wss:// 地址并建立未认证 WSS /api/v1/ws
-    Server-->>App: auth_required（token / basic）
-    alt Token 认证
-        App->>Server: authenticate（request_id，api_token）
-    else 账密认证
-        App->>Server: authenticate（request_id，username，password）
-    end
-    Server-->>App: authenticated（相同 request_id；basic 时返回新 api_token）
+    Server-->>App: auth_required（basic）
+    App->>Server: authenticate（request_id，username，password）
+    Server-->>App: authenticated（相同 request_id，不返回用户级 Token）
     App->>Server: register_device（request_id，platform，push_provider，push_token，name）
-    Server->>Server: 生成 device_id 与 ws_token，保存设备关系并绑定当前连接
-    Server-->>App: device_registered（相同 request_id，device_id，ws_token，user）
+    Server->>Server: 验证当前连接已通过账密认证，生成或恢复 device_id 并签发限时 ws_token
+    Server-->>App: device_registered（相同 request_id，device_id，ws_token，ws_token_expires_at，user）
     Server-->>App: hello（server_time，missed_events，capabilities）
     App-->>Server: hello（platform，app_version，capabilities）
 
-    opt 双方支持 api_token_rotation
-        Server-->>App: api_token_rotated（rotation_id，新 api_token，expires_at，旧 Token 宽限期）
-        App->>App: 校验并持久化新 api_token
-        App-->>Server: api_token_rotation_ack（rotation_id）
+    opt ws_token 到期前轮换
+        Server-->>App: ws_token_rotated（rotation_id，新 ws_token，expires_at，旧 Token 宽限期）
+        App->>App: 校验并成功持久化新 ws_token
+        App-->>Server: ws_token_rotation_ack（rotation_id）
     end
 
     opt missed_events > 0
@@ -481,8 +483,8 @@ sequenceDiagram
         Server-->>App: device_revoked（reason）
         Server--xApp: 以 1008 Policy Violation 关闭 WSS
         App->>App: 清除设备凭证并停止自动重连
-    else 平台吊销用户凭证
-        Server->>Server: 先使 api_token 及需要联动的 ws_token 失效
+    else 平台吊销用户全部设备会话
+        Server->>Server: 先使该用户全部设备与 ws_token 失效
         Server-->>App: credentials_revoked（reason）
         Server--xApp: 以 1008 Policy Violation 关闭 WSS
         App->>App: 清除受影响凭证并停止自动重连
@@ -502,4 +504,4 @@ curl -X POST localhost:3930/push \
   -d '{"title":"Deploy finished","body":"Build #42 passed","severity":"Info","expires_at":"2027-01-01T12:00:00+08:00"}'
 ```
 
-Rust demo 使用内存设备和事件存储，覆盖认证、注册、当前连接绑定、补拉、通知、回执、过期处理和 API Token 定期轮换。默认每 300 秒轮换一次，可用 `DEMO_API_TOKEN_ROTATE_SECS` 调整，设为 `0` 关闭；测试时可设为 `1` 快速观察 `api_token_rotated` 与 ACK。它不实现生产级持久化、真实 FCM/APNs 或国内厂商云端密钥。其他语言示例位于 `docs/examples/remote-server/`，仅覆盖基础本地联调流程。
+Rust demo 使用内存设备和事件存储，覆盖账密认证、注册、当前连接绑定、补拉、通知、回执、过期处理、`ws_token` 定期轮换、ACK 丢失后的重发和吊销。默认每 300 秒轮换一次，可用 `DEMO_WS_TOKEN_ROTATE_SECS` 调整，设为 `0` 关闭；Token 默认有效期 600 秒，可用 `DEMO_WS_TOKEN_TTL_SECS` 调整；旧 Token 宽限期默认为 30 秒，可用 `DEMO_WS_TOKEN_OLD_GRACE_SECS` 调整。测试时可把轮换间隔设为 `1` 快速观察 `ws_token_rotated` 与 ACK。`DELETE /devices/{device_id}` 吊销一台设备，`POST /credentials/revoke` 吊销全部设备。它不实现生产级持久化、真实 FCM/APNs 或国内厂商云端密钥。其他语言示例位于 `docs/examples/remote-server/`，覆盖基础本地联调流程。

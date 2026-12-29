@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Bell, BellOff, Search, SlidersHorizontal, Trash2, X } from "lucide-react";
 import { useNavigate } from "react-router-dom";
 import { useNotifications } from "@/hooks/useNotifications";
+import { useConfig } from "@/hooks/useConfig";
 import { useDnd } from "@/hooks/useDnd";
 import { usePlatform } from "@/hooks/usePlatform";
 import { useI18n } from "@/i18n";
@@ -85,7 +86,8 @@ function MobileConnectionStatus() {
 export function DashboardPage() {
   const t = useI18n();
   const { isMobile } = usePlatform();
-  const { notifications, clear, clearBefore } = useNotifications(200);
+  const { config } = useConfig();
+  const { notifications, clear, clearBefore } = useNotifications(config.notification.max_history);
   const { effectiveDnd, scheduledDnd, toggle } = useDnd();
   const [newIds, setNewIds] = useState<Set<string>>(new Set());
   const [search, setSearch] = useState("");
@@ -319,7 +321,7 @@ export function DashboardPage() {
           onCleared={handleCleared}
         />
       )}
-      {selected && <NotificationDetailSheet event={selected} onClose={() => setSelected(null)} />}
+      {selected && <NotificationDetailSheet event={selected} onClose={() => setSelected(null)} onOpened={setSelected} />}
     </div>
   );
 }

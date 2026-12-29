@@ -10,6 +10,7 @@ static unsigned long long eventId = 0;
 static char latestDevice[64] = "";
 static char latestWsToken[64] = "";
 static int authenticatedMarker;
+static time_t latestWsTokenExpiry = 0;
 
 static const char* now(char text[32]) {
     time_t t = time(NULL);
@@ -17,9 +18,10 @@ static const char* now(char text[32]) {
     return text;
 }
 
-static const char* authMethod(void) {
-    const char* method = getenv("DEMO_AUTH_METHOD");
-    return method && !strcmp(method, "basic") ? "basic" : "token";
+static const char* wsTokenExpiry(char text[32]) {
+    time_t t = time(NULL) + 3600;
+    strftime(text, 32, "%Y-%m-%dT%H:%M:%SZ", gmtime(&t));
+    return text;
 }
 
 static int field(struct mg_str json, const char* path, char* output, size_t size) {
@@ -56,7 +58,7 @@ static void eventHandler(struct mg_connection* c, int event, void* data) {
         if (mg_http_match_uri(hm, "/api/v1/ws")) {
             char token[128] = "";
             int hasToken = mg_http_get_var(&hm->query, "token", token, sizeof(token)) > 0;
-            c->fn_data = hasToken && !strcmp(token, latestWsToken) ? c : NULL;
+            c->fn_data = hasToken && !strcmp(token, latestWsToken) && time(NULL) < latestWsTokenExpiry ? c : NULL;
             mg_ws_upgrade(c, hm, NULL);
         } else if (mg_http_match_uri(hm, "/push")) {
             char timestamp[32], message[2048];
@@ -79,7 +81,7 @@ static void eventHandler(struct mg_connection* c, int event, void* data) {
         if (!c->fn_data) {
             char output[256];
             snprintf(output, sizeof(output),
-                "{\"v\":1,\"type\":\"auth_required\",\"method\":\"%s\"}", authMethod());
+                "{\"v\":1,\"type\":\"auth_required\",\"method\":\"basic\"}");
             send(c, output);
         } else {
             hello(c);
@@ -90,24 +92,19 @@ static void eventHandler(struct mg_connection* c, int event, void* data) {
         field(wm->data, "$.type", type, sizeof(type));
         field(wm->data, "$.request_id", requestId, sizeof(requestId));
         if (!strcmp(type, "authenticate")) {
-            char apiToken[256] = "", username[128] = "", password[128] = "";
+            char username[128] = "", password[128] = "";
             field(wm->data, "$.method", method, sizeof(method));
-            field(wm->data, "$.api_token", apiToken, sizeof(apiToken));
             field(wm->data, "$.username", username, sizeof(username));
             field(wm->data, "$.password", password, sizeof(password));
-            int valid = (!strcmp(method, "token") && apiToken[0]) ||
-                (!strcmp(method, "basic") && username[0] && password[0]);
-            if (!valid || strcmp(method, authMethod())) {
+            int valid = !strcmp(method, "basic") && username[0] && password[0];
+            if (!valid) {
                 error(c, requestId, "unauthorized", "invalid credentials");
                 return;
             }
             c->fn_data = &authenticatedMarker;
             char output[768];
             snprintf(output, sizeof(output),
-                "{\"v\":1,\"type\":\"authenticated\",\"request_id\":\"%s\"%s%s%s}",
-                requestId, !strcmp(method, "basic") ? ",\"api_token\":\"" : "",
-                !strcmp(method, "basic") ? "demo-api-token" : "",
-                !strcmp(method, "basic") ? "\"" : "");
+                "{\"v\":1,\"type\":\"authenticated\",\"request_id\":\"%s\"}", requestId);
             send(c, output);
         } else if (!strcmp(type, "register_device")) {
             if (c->fn_data != &authenticatedMarker) {
@@ -116,11 +113,12 @@ static void eventHandler(struct mg_connection* c, int event, void* data) {
             }
             snprintf(latestDevice, sizeof(latestDevice), "dev_%llu", ++eventId);
             snprintf(latestWsToken, sizeof(latestWsToken), "wst_%llu", eventId);
+            latestWsTokenExpiry = time(NULL) + 3600;
             c->fn_data = c;
-            char output[1024];
+            char output[1024], expiry[32];
             snprintf(output, sizeof(output),
-                "{\"v\":1,\"type\":\"device_registered\",\"request_id\":\"%s\",\"device_id\":\"%s\",\"ws_token\":\"%s\",\"user\":{\"username\":\"demo-user\",\"display_name\":\"Demo User\"}}",
-                requestId, latestDevice, latestWsToken);
+                "{\"v\":1,\"type\":\"device_registered\",\"request_id\":\"%s\",\"device_id\":\"%s\",\"ws_token\":\"%s\",\"ws_token_expires_at\":\"%s\",\"user\":{\"username\":\"demo-user\",\"display_name\":\"Demo User\"}}",
+                requestId, latestDevice, latestWsToken, wsTokenExpiry(expiry));
             send(c, output);
             hello(c);
         } else if (!strcmp(type, "catch_up")) {

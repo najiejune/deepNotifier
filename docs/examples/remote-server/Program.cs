@@ -9,7 +9,7 @@ var builder = WebApplication.CreateBuilder(args);
 var app = builder.Build();
 var clients = new ConcurrentDictionary<WebSocket, string>();
 var devices = new ConcurrentDictionary<string, string>();
-var authMethod = Environment.GetEnvironmentVariable("DEMO_AUTH_METHOD") == "basic" ? "basic" : "token";
+var deviceExpiries = new ConcurrentDictionary<string, DateTimeOffset>();
 
 app.UseWebSockets();
 app.MapGet("/healthz", () => "ok");
@@ -26,7 +26,8 @@ app.Map("/api/v1/ws", async context =>
     var token = context.Request.Query["token"].ToString();
     if (!string.IsNullOrEmpty(token))
     {
-        if (!devices.TryGetValue(token, out var existingDevice))
+        if (!devices.TryGetValue(token, out var existingDevice) ||
+            !deviceExpiries.TryGetValue(token, out var expiry) || expiry <= DateTimeOffset.UtcNow)
         {
             await SendError(socket, null, "unauthorized", "invalid ws_token");
             await socket.CloseAsync(WebSocketCloseStatus.PolicyViolation, "unauthorized", CancellationToken.None);
@@ -38,7 +39,7 @@ app.Map("/api/v1/ws", async context =>
     }
     else
     {
-        await SendJson(socket, new { v = 1, type = "auth_required", method = authMethod });
+        await SendJson(socket, new { v = 1, type = "auth_required", method = "basic" });
     }
 
     var buffer = new byte[64 * 1024];
@@ -62,18 +63,14 @@ app.Map("/api/v1/ws", async context =>
             if (type == "authenticate")
             {
                 var method = root.GetProperty("method").GetString();
-                var valid = (method == "token" && !string.IsNullOrEmpty(Property(root, "api_token"))) ||
-                    (method == "basic" && !string.IsNullOrEmpty(Property(root, "username")) && !string.IsNullOrEmpty(Property(root, "password")));
-                if (!valid || method != authMethod)
+                var valid = method == "basic" && !string.IsNullOrEmpty(Property(root, "username")) && !string.IsNullOrEmpty(Property(root, "password"));
+                if (!valid)
                 {
                     await SendError(socket, requestId, "unauthorized", "invalid credentials");
                     continue;
                 }
                 authenticated = true;
-                if (method == "basic")
-                    await SendJson(socket, new { v = 1, type = "authenticated", request_id = requestId, api_token = "demo-api-token" });
-                else
-                    await SendJson(socket, new { v = 1, type = "authenticated", request_id = requestId });
+                await SendJson(socket, new { v = 1, type = "authenticated", request_id = requestId });
             }
             else if (type == "register_device")
             {
@@ -84,7 +81,9 @@ app.Map("/api/v1/ws", async context =>
                 }
                 var deviceId = $"dev_{Guid.NewGuid()}";
                 var wsToken = $"wst_{Guid.NewGuid()}";
+                var expiresAt = DateTimeOffset.UtcNow.AddHours(1);
                 devices[wsToken] = deviceId;
+                deviceExpiries[wsToken] = expiresAt;
                 clients[socket] = deviceId;
                 registered = true;
                 await SendJson(socket, new
@@ -94,6 +93,7 @@ app.Map("/api/v1/ws", async context =>
                     request_id = requestId,
                     device_id = deviceId,
                     ws_token = wsToken,
+                    ws_token_expires_at = expiresAt.ToString("O"),
                     user = new { username = "demo-user", display_name = "Demo User" },
                 });
                 await SendJson(socket, Hello());

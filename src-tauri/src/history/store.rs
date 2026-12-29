@@ -92,6 +92,19 @@ impl NotificationHistory {
             .and_then(|event| event.device_state.clone())
     }
 
+    pub fn update_handling_state(
+        &mut self,
+        id: &str,
+        state: dn_core::NotificationHandlingState,
+    ) -> bool {
+        let Some(event) = self.events.iter_mut().find(|event| event.id == id) else {
+            return false;
+        };
+        event.handling_state = Some(state);
+        self.save();
+        true
+    }
+
     pub fn clear(&mut self) -> usize {
         let deleted = self.events.len();
         self.events.clear();
@@ -142,6 +155,9 @@ mod tests {
             pid: None,
             todo: None,
             expires_at: None,
+            project: None,
+            handling_prompt: None,
+            handling_state: None,
             device_state: None,
             styles: None,
         }
@@ -242,6 +258,34 @@ mod tests {
         let restored = NotificationHistory::load(&dir, 3);
         assert_eq!(restored.len(), 1);
         assert_eq!(restored.iter().next().unwrap().id, "three");
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn handling_state_survives_reload() {
+        let dir = config_dir("handling-state");
+        let mut history = NotificationHistory::load(&dir, 3);
+        history.push(event("one"));
+        assert!(history.update_handling_state(
+            "one",
+            dn_core::NotificationHandlingState {
+                opened_at: chrono::Local::now(),
+                cli_id: "codex".into(),
+                project_path: "E:/GoProject/deepNotifier".into(),
+            },
+        ));
+        drop(history);
+
+        let restored = NotificationHistory::load(&dir, 3);
+        let state = restored
+            .iter()
+            .next()
+            .unwrap()
+            .handling_state
+            .as_ref()
+            .unwrap();
+        assert_eq!(state.cli_id, "codex");
+        assert_eq!(state.project_path, "E:/GoProject/deepNotifier");
         fs::remove_dir_all(dir).ok();
     }
 }

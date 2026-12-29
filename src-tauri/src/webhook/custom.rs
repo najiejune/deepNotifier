@@ -1,6 +1,6 @@
 use crate::notifier::dispatcher::{NotificationEvent, NotificationSource, Severity};
 use chrono::Local;
-use dn_core::{NotificationDisplayStyles, TodoEvent};
+use dn_core::{NotificationDisplayStyles, NotificationProject, TodoEvent};
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -86,6 +86,47 @@ fn optional_string_array(payload: &Value, field: &str) -> Option<Vec<String>> {
                 .map(String::from)
                 .collect()
         })
+    })
+}
+
+fn parse_project(payload: &Value) -> Option<NotificationProject> {
+    let nested = payload.get("project").filter(|value| value.is_object());
+    let path = optional_string(payload, "cwd").or_else(|| {
+        nested
+            .and_then(|project| project.get("path"))
+            .and_then(|value| value.as_str())
+            .map(String::from)
+    });
+    let name = optional_string(payload, "project_name")
+        .or_else(|| optional_string(payload, "project"))
+        .or_else(|| {
+            nested
+                .and_then(|project| project.get("name"))
+                .and_then(|value| value.as_str())
+                .map(String::from)
+        })
+        .or_else(|| {
+            path.as_deref().and_then(|path| {
+                path.trim_end_matches(['/', '\\'])
+                    .rsplit(['/', '\\'])
+                    .next()
+                    .filter(|name| !name.is_empty())
+                    .map(String::from)
+            })
+        });
+    let source_id = optional_string(payload, "source_project_id").or_else(|| {
+        nested
+            .and_then(|project| project.get("source_id"))
+            .and_then(|value| value.as_str())
+            .map(String::from)
+    });
+    if name.is_none() && source_id.is_none() && path.is_none() {
+        return None;
+    }
+    Some(NotificationProject {
+        name,
+        source_id,
+        path,
     })
 }
 
@@ -206,6 +247,15 @@ pub fn parse_custom_event(
         pid,
         todo,
         expires_at: None,
+        project: parse_project(payload),
+        handling_prompt: optional_string(payload, "handling_prompt").or_else(|| {
+            payload
+                .get("handling")
+                .and_then(|handling| handling.get("prompt"))
+                .and_then(|value| value.as_str())
+                .map(String::from)
+        }),
+        handling_state: None,
         device_state: None,
         styles: parse_styles(payload),
     }

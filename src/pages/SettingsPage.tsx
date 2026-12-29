@@ -13,6 +13,7 @@ import {
   CircleHelp,
   ChevronRight,
   ArrowLeft,
+  ListChecks,
 } from "lucide-react";
 import { cn } from "@/lib/cn";
 import { useConfig } from "@/hooks/useConfig";
@@ -28,12 +29,14 @@ import { PomodoroSettings } from "@/components/settings/PomodoroSettings";
 import { HookSettings } from "@/components/settings/HookSettings";
 import { SubscriptionSettings } from "@/components/settings/SubscriptionSettings";
 import { HelpAbout } from "@/components/settings/HelpAbout";
+import { NotificationHandlingSettings } from "@/components/settings/NotificationHandlingSettings";
 
 type Section =
   | "general"
   | "poll"
   | "subscription"
   | "notification"
+  | "handling"
   | "dnd"
   | "pomodoro"
   | "hook"
@@ -44,6 +47,7 @@ const DESKTOP_SECTIONS: Section[] = [
   "notification",
   "subscription",
   "poll",
+  "handling",
   "hook",
   "dnd",
   "pomodoro",
@@ -83,6 +87,7 @@ export function SettingsPage() {
     { id: "notification", label: t.settings.nav.notifications, title: t.settings.sections.notifications, icon: Bell },
     { id: "subscription", label: t.settings.nav.subscription, title: t.settings.sections.subscription, icon: Webhook },
     { id: "poll", label: t.settings.nav.poll, title: t.settings.sections.poll, icon: Rss },
+    { id: "handling", label: t.settings.nav.handling, title: t.settings.sections.handling, icon: ListChecks },
     { id: "hook", label: t.settings.nav.hook, title: t.settings.sections.hook, icon: Terminal },
     { id: "dnd", label: t.settings.nav.dnd, title: t.settings.sections.dnd, icon: Moon },
     { id: "pomodoro", label: t.settings.nav.pomodoro, title: t.settings.sections.pomodoro, icon: Clock },
@@ -140,6 +145,13 @@ export function SettingsPage() {
           <DndSettings
             config={config.dnd}
             onChange={(v) => update("dnd", v)}
+          />
+        );
+      case "handling":
+        return (
+          <NotificationHandlingSettings
+            config={config.notification_handling}
+            onChange={(v) => update("notification_handling", v)}
           />
         );
       case "pomodoro":

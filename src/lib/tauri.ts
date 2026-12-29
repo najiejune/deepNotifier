@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import type { AppConfig, AppInfo, CliStatus, GeneratedCertificateBundle, KokoroPackageStatus, NotificationEvent, ServerAuthChallenge, ServerAuthMethod, ServerStatus, TimerState, TodoItem, HookInstallResult } from "@/types";
+import type { AppConfig, AppInfo, CliProjectCandidate, CliStatus, GeneratedCertificateBundle, KokoroPackageStatus, NotificationEvent, NotificationHandlingConfig, NotificationHandlingOptions, NotificationProject, NotificationTerminal, ServerAuthChallenge, ServerAuthMethod, ServerStatus, TimerState, TodoItem, HookInstallResult } from "@/types";
 
 export const api = {
   getConfig: () => invoke<AppConfig>("get_config"),
@@ -20,6 +20,15 @@ export const api = {
     invoke<number>("clear_notifications_before", { olderThanDays }),
   previewCliAlert: (eventType: "stop" | "notification" | "posttooluse", title: string, body: string) =>
     invoke<void>("cli_alert_preview", { eventType, title, body }),
+  notificationHandlingOptions: (event: NotificationEvent) =>
+    invoke<NotificationHandlingOptions>("notification_handling_options", { event }),
+  notificationCliProjectCandidates: (cliId: string) =>
+    invoke<CliProjectCandidate[]>("notification_cli_project_candidates", { cliId }),
+  notificationTerminals: () => invoke<NotificationTerminal[]>("notification_terminals"),
+  openNotificationCli: (event: NotificationEvent, cliId: string, project: NotificationProject, terminal?: string) =>
+    invoke<NotificationEvent>("open_notification_cli", { event, cliId, project, terminal }),
+  clearNotificationProjectMapping: (source: string, project: string) =>
+    invoke<NotificationHandlingConfig>("clear_notification_project_mapping", { source, project }),
 
   stopTimer: () => invoke<TimerState>("stop_timer"),
   pauseTimer: () => invoke<TimerState>("pause_timer"),
@@ -97,14 +106,8 @@ export const api = {
     invoke<void>("mobile_server_set_certificate", { serverId, certificatePath }),
   mobileServerClearCertificate: (serverId: string) =>
     invoke<void>("mobile_server_clear_certificate", { serverId }),
-  mobileServerRegister: (
-    serverId: string,
-    authMethod: ServerAuthMethod,
-    apiToken: string,
-    username: string,
-    password: string,
-  ) =>
-    invoke<void>("mobile_server_register", { serverId, authMethod, apiToken, username, password }),
+  mobileServerRegister: (serverId: string, username: string, password: string) =>
+    invoke<void>("mobile_server_register", { serverId, username, password }),
   mobileServerConnect: (serverId: string, reauthenticate = false) =>
     invoke<ServerAuthMethod | null>("mobile_server_connect", { serverId, reauthenticate }),
   mobileServerDisconnect: (serverId: string) =>

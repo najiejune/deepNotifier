@@ -10,7 +10,7 @@
 |------|------|
 | **Webhook** | 接收 GitHub / GitLab / Bitbucket / 自定义 webhook 事件 |
 | **Poll** | 定时轮询 HTTP 端点，解析 JSON 通知 |
-| **远程 WSS 订阅** | 主动连接自建告警服务端，支持多服务端、认证注册、断线补拉和 API Token 轮换 |
+| **远程 WSS 订阅** | 主动连接自建告警服务端，支持多服务端、认证注册、断线补拉和 ws_token 轮换 |
 | **Agent Hook** | 向 AI 编程 Agent（Claude Code、Codex、Kimi Code 等）注入 hook，接收任务完成、通知、审批超时提醒 |
 | **通知** | 声音、应用内弹窗（Bitbucket 风格）、滚动字幕 |
 | **勿扰模式** | 定时 DND 计划，按周重复，静音通知 |
@@ -66,12 +66,12 @@ curl -X POST http://localhost:3927/webhook/custom \
 deepNotifier 主动连接你自行部署的告警服务端，通过 WSS 接收实时通知，并在断线重连后补拉离线事件。支持：
 
 - 多服务端独立配置、连接状态和凭证管理
-- API Token 或用户名/密码认证、设备注册与注销
+- 用户名/密码认证、设备注册与注销
 - 通知去重、断线补拉、过期控制和打开/关闭回执
-- `api_token_rotation`：服务端定期签发新 API Token，客户端保存后确认，当前连接和 `ws_token` 不变
+- `ws_token` 到期与轮换：客户端成功保存新 Token 后确认，旧 Token 在宽限期后失效
 - 私有 CA 证书导入；所有业务连接强制使用 HTTPS/WSS
 
-在 **设置 → 通知订阅 → 远程 WebSocket 订阅** 中添加 `wss://` 服务根地址（无需追加 `/api/v1/ws`），再按服务端要求完成 Token 或账密认证。完整消息格式见 [客户端—服务端协议 v1](docs/protocol-v1.md)，本地联调步骤见 [使用指南](docs/user-guide.zh-CN.md#远程-websocket-订阅)。
+在 **设置 → 通知订阅 → 远程 WebSocket 订阅** 中添加 `wss://` 服务根地址（无需追加 `/api/v1/ws`），再完成账密认证。完整消息格式见 [客户端—服务端协议 v1](docs/protocol-v1.md)，本地联调步骤见 [使用指南](docs/user-guide.zh-CN.md#远程-websocket-订阅)。
 
 ### Agent Hook
 

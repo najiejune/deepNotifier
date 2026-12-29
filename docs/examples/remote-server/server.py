@@ -1,21 +1,20 @@
 # Python 3.10+; dependency: aiohttp
 # Run: python -m pip install aiohttp && python server.py
-import os
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from aiohttp import WSMsgType, web
 
 clients: dict[web.WebSocketResponse, str] = {}
-devices: dict[str, str] = {}
+devices: dict[str, tuple[str, datetime]] = {}
 
 
 def now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def auth_method() -> str:
-    return "basic" if os.getenv("DEMO_AUTH_METHOD") == "basic" else "token"
+def ws_token_expiry() -> datetime:
+    return datetime.now(timezone.utc) + timedelta(hours=1)
 
 
 def hello() -> dict:
@@ -36,16 +35,16 @@ async def websocket(request: web.Request) -> web.WebSocketResponse:
     registered = False
     token = request.query.get("token")
     if token:
-        device_id = devices.get(token)
-        if not device_id:
+        device = devices.get(token)
+        if not device or device[1] <= datetime.now(timezone.utc):
             await error(socket, None, "unauthorized", "invalid ws_token")
             await socket.close()
             return socket
-        clients[socket] = device_id
+        clients[socket] = device[0]
         registered = True
         await socket.send_json(hello())
     else:
-        await socket.send_json({"v": 1, "type": "auth_required", "method": auth_method()})
+        await socket.send_json({"v": 1, "type": "auth_required", "method": "basic"})
 
     try:
         async for incoming in socket:
@@ -59,28 +58,25 @@ async def websocket(request: web.Request) -> web.WebSocketResponse:
             kind = message.get("type")
             request_id = message.get("request_id")
             if kind == "authenticate":
-                valid = ((message.get("method") == "token" and message.get("api_token")) or
-                         (message.get("method") == "basic" and message.get("username") and message.get("password")))
-                if not valid or message.get("method") != auth_method():
+                valid = (message.get("method") == "basic" and message.get("username") and message.get("password"))
+                if not valid:
                     await error(socket, request_id, "unauthorized", "invalid credentials")
                     continue
                 authenticated = True
-                response = {"v": 1, "type": "authenticated", "request_id": request_id}
-                if message.get("method") == "basic":
-                    response["api_token"] = "demo-api-token"
-                await socket.send_json(response)
+                await socket.send_json({"v": 1, "type": "authenticated", "request_id": request_id})
             elif kind == "register_device":
                 if not authenticated:
                     await error(socket, request_id, "unauthorized", "authenticate first")
                     continue
                 device_id = f"dev_{uuid.uuid4()}"
                 ws_token = f"wst_{uuid.uuid4()}"
-                devices[ws_token] = device_id
+                expires_at = ws_token_expiry()
+                devices[ws_token] = (device_id, expires_at)
                 clients[socket] = device_id
                 registered = True
                 await socket.send_json({
                     "v": 1, "type": "device_registered", "request_id": request_id,
-                    "device_id": device_id, "ws_token": ws_token,
+                    "device_id": device_id, "ws_token": ws_token, "ws_token_expires_at": expires_at.isoformat(),
                     "user": {"username": "demo-user", "display_name": "Demo User"},
                 })
                 await socket.send_json(hello())
@@ -132,5 +128,5 @@ app.router.add_get("/healthz", lambda _: web.Response(text="ok"))
 app.router.add_post("/push", push)
 
 if __name__ == "__main__":
-    print("WSS protocol demo on :3930; add TLS in front; authentication:", auth_method())
+    print("WSS protocol demo on :3930; add TLS in front; authentication: basic")
     web.run_app(app, host="0.0.0.0", port=3930)

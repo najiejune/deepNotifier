@@ -2,7 +2,7 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "main-capability",
   "description": "Permissions for deepNotifier",
-  "windows": ["main", "marquee", "toast"],
+  "windows": ["main", "marquee", "toast", "notification-detail"],
   "permissions": [
     "core:default",
     "core:window:default",

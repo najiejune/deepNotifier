@@ -85,7 +85,6 @@ export function ServerSettings({ config, onChange }: Props) {
   const [authTarget, setAuthTarget] = useState<AuthTarget | null>(null);
   const authTargetRef = useRef<AuthTarget | null>(null);
   const dismissedAuthRef = useRef<Set<string>>(new Set());
-  const [token, setToken] = useState("");
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [confirmRemove, setConfirmRemove] = useState<string | null>(null);
@@ -180,7 +179,6 @@ export function ServerSettings({ config, onChange }: Props) {
     if (current?.serverId === serverId && current.method === method) return;
     const next = { serverId, method, reason };
     authTargetRef.current = next;
-    setToken(method === "token" ? endpoint?.api_token ?? "" : "");
     setUsername(endpoint?.username ?? "");
     setPassword("");
     setActionError(null);
@@ -296,13 +294,7 @@ export function ServerSettings({ config, onChange }: Props) {
     setBusyId(target.serverId);
     setActionError(null);
     try {
-      await api.mobileServerRegister(
-        target.serverId,
-        target.method,
-        target.method === "token" ? token.trim() : "",
-        target.method === "basic" ? username.trim() : "",
-        target.method === "basic" ? password : "",
-      );
+      await api.mobileServerRegister(target.serverId, username.trim(), password);
       await ensureNotifyPermission();
       await reload();
       setPassword("");
@@ -424,9 +416,7 @@ export function ServerSettings({ config, onChange }: Props) {
   const authEndpoint = authTarget
     ? config.endpoints.find((endpoint) => endpoint.id === authTarget.serverId) ?? null
     : null;
-  const credentialsReady = authTarget?.method === "token"
-    ? !!token.trim()
-    : !!username.trim() && !!password;
+  const credentialsReady = !!username.trim() && !!password;
   const authDescription = authTarget?.reason === "token_expired"
     ? t.settings.server.authTokenExpired
     : authTarget?.reason === "token_revoked"
@@ -526,7 +516,7 @@ export function ServerSettings({ config, onChange }: Props) {
                     <span className={cn("w-2 h-2 shrink-0 rounded-full", stateDot[state])} />
                     <span className="text-sm font-medium">{stateLabel}</span>
                     <span className="rounded-full bg-black/5 px-2 py-0.5 text-[10px] text-text-muted">
-                      {endpoint.auth_method === "token" ? t.settings.server.authToken : t.settings.server.authBasic}
+                      {t.settings.server.authBasic}
                     </span>
                   </div>
                   {editingId === endpoint.id ? (
@@ -889,7 +879,7 @@ export function ServerSettings({ config, onChange }: Props) {
           >
             <div>
               <p className="text-sm font-semibold">
-                {t.settings.server.authTitle} · {authTarget.method === "token" ? t.settings.server.authToken : t.settings.server.authBasic}
+                {t.settings.server.authTitle} · {t.settings.server.authBasic}
               </p>
               {authEndpoint && (
                 <code className="mt-2 block break-all text-[11px] font-mono text-text-secondary">{authEndpoint.server_url}</code>
@@ -897,42 +887,26 @@ export function ServerSettings({ config, onChange }: Props) {
               <p className="text-xs text-text-muted mt-1">{authDescription}</p>
             </div>
 
-            {authTarget.method === "token" ? (
-              <label className="block space-y-1.5">
-                <span className="text-xs font-medium">{t.settings.server.apiToken}</span>
-                <Input
-                  type="password"
-                  autoComplete="off"
-                  autoFocus
-                  value={token}
-                  onChange={(event) => setToken(event.target.value)}
-                  placeholder={t.settings.server.apiTokenPlaceholder}
-                />
-              </label>
-            ) : (
-              <>
-                <label className="block space-y-1.5">
-                  <span className="text-xs font-medium">{t.settings.server.username}</span>
-                  <Input
-                    autoComplete="username"
-                    autoFocus
-                    value={username}
-                    onChange={(event) => setUsername(event.target.value)}
-                    placeholder={t.settings.server.usernamePlaceholder}
-                  />
-                </label>
-                <label className="block space-y-1.5">
-                  <span className="text-xs font-medium">{t.settings.server.password}</span>
-                  <Input
-                    type="password"
-                    autoComplete="current-password"
-                    value={password}
-                    onChange={(event) => setPassword(event.target.value)}
-                    placeholder={t.settings.server.passwordPlaceholder}
-                  />
-                </label>
-              </>
-            )}
+            <label className="block space-y-1.5">
+              <span className="text-xs font-medium">{t.settings.server.username}</span>
+              <Input
+                autoComplete="username"
+                autoFocus
+                value={username}
+                onChange={(event) => setUsername(event.target.value)}
+                placeholder={t.settings.server.usernamePlaceholder}
+              />
+            </label>
+            <label className="block space-y-1.5">
+              <span className="text-xs font-medium">{t.settings.server.password}</span>
+              <Input
+                type="password"
+                autoComplete="current-password"
+                value={password}
+                onChange={(event) => setPassword(event.target.value)}
+                placeholder={t.settings.server.passwordPlaceholder}
+              />
+            </label>
 
             {actionError?.serverId === authTarget.serverId && (
               <p className="text-xs text-red break-words">{actionError.message}</p>

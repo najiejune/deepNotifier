@@ -19,6 +19,9 @@ fn sample_event() -> NotificationEvent {
         pid: None,
         todo: None,
         expires_at: None,
+        project: None,
+        handling_prompt: None,
+        handling_state: None,
         device_state: None,
         styles: None,
     }
@@ -182,7 +185,7 @@ fn missing_v_field_defaults_to_one() {
 #[test]
 fn auth_required_reason_is_optional_and_forward_compatible() {
     let legacy: ServerMessage =
-        serde_json::from_str(r#"{"v":1,"type":"auth_required","method":"token"}"#).unwrap();
+        serde_json::from_str(r#"{"v":1,"type":"auth_required","method":"basic"}"#).unwrap();
     assert!(matches!(
         legacy,
         ServerMessage::AuthRequired { reason: None, .. }
@@ -222,9 +225,25 @@ fn authentication_and_registration_use_correlated_websocket_messages() {
             "password": "secret"
         })
     );
+    assert!(serde_json::from_str::<ClientMessage>(
+        r#"{"v":1,"type":"authenticate","request_id":"legacy","method":"token","api_token":"dnp_legacy"}"#
+    )
+    .is_err());
+    let authenticated = ServerMessage::Authenticated {
+        v: 1,
+        request_id: "req-auth".into(),
+    };
+    assert_eq!(
+        serde_json::to_value(authenticated).unwrap(),
+        serde_json::json!({
+            "v": 1,
+            "type": "authenticated",
+            "request_id": "req-auth"
+        })
+    );
 
     let registered: ServerMessage = serde_json::from_str(
-        r#"{"v":1,"type":"device_registered","request_id":"req-register","device_id":"dev-1","ws_token":"ws-1","user":{"username":"alice","display_name":"Alice"}}"#,
+        r#"{"v":1,"type":"device_registered","request_id":"req-register","device_id":"dev-1","ws_token":"ws-1","ws_token_expires_at":"2027-01-01T00:00:00Z","user":{"username":"alice","display_name":"Alice"}}"#,
     )
     .unwrap();
     match registered {
@@ -235,6 +254,7 @@ fn authentication_and_registration_use_correlated_websocket_messages() {
         } => {
             assert_eq!(request_id, "req-register");
             assert_eq!(registration.device_id, "dev-1");
+            assert_eq!(registration.ws_token_expires_at, "2027-01-01T00:00:00Z");
             let user = registration.user.unwrap();
             assert_eq!(user.username, "alice");
             assert_eq!(user.display_name.as_deref(), Some("Alice"));
@@ -362,13 +382,11 @@ fn severity_serialization_is_pascal_case() {
 }
 
 #[test]
-fn api_token_rotation_roundtrip_and_capability() {
-    assert!(CLIENT_CAPABILITIES.contains(&CAP_API_TOKEN_ROTATION));
-
-    let rotated = ServerMessage::ApiTokenRotated {
+fn ws_token_rotation_roundtrip_without_rotation_capability() {
+    let rotated = ServerMessage::WsTokenRotated {
         v: 1,
         rotation_id: "rot-1".into(),
-        api_token: "dnp_new".into(),
+        ws_token: "wst_new".into(),
         expires_at: "2026-12-18T18:00:00+08:00".into(),
         old_token_grace_seconds: 30,
     };
@@ -377,9 +395,9 @@ fn api_token_rotation_roundtrip_and_capability() {
         encoded,
         serde_json::json!({
             "v": 1,
-            "type": "api_token_rotated",
+            "type": "ws_token_rotated",
             "rotation_id": "rot-1",
-            "api_token": "dnp_new",
+            "ws_token": "wst_new",
             "expires_at": "2026-12-18T18:00:00+08:00",
             "old_token_grace_seconds": 30
         })
@@ -387,10 +405,10 @@ fn api_token_rotation_roundtrip_and_capability() {
     let decoded: ServerMessage = serde_json::from_value(encoded).unwrap();
     assert!(matches!(
         decoded,
-        ServerMessage::ApiTokenRotated { rotation_id, .. } if rotation_id == "rot-1"
+        ServerMessage::WsTokenRotated { rotation_id, .. } if rotation_id == "rot-1"
     ));
 
-    let ack = ClientMessage::ApiTokenRotationAck {
+    let ack = ClientMessage::WsTokenRotationAck {
         v: 1,
         rotation_id: "rot-1".into(),
     };
@@ -398,7 +416,7 @@ fn api_token_rotation_roundtrip_and_capability() {
         serde_json::to_value(ack).unwrap(),
         serde_json::json!({
             "v": 1,
-            "type": "api_token_rotation_ack",
+            "type": "ws_token_rotation_ack",
             "rotation_id": "rot-1"
         })
     );

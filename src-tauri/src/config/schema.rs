@@ -9,6 +9,7 @@ pub struct AppConfig {
     pub webhook: WebhookConfig,
     pub poll: PollConfig,
     pub notification: NotificationConfig,
+    pub notification_handling: NotificationHandlingConfig,
     pub dnd: DndConfig,
     pub timer: TimerConfig,
     pub marquee: MarqueeConfig,
@@ -24,6 +25,7 @@ impl Default for AppConfig {
             webhook: WebhookConfig::default(),
             poll: PollConfig::default(),
             notification: NotificationConfig::default(),
+            notification_handling: NotificationHandlingConfig::default(),
             dnd: DndConfig::default(),
             timer: TimerConfig::default(),
             marquee: MarqueeConfig::default(),
@@ -202,12 +204,69 @@ impl Default for NotificationConfig {
             tts_engine: TtsEngine::System,
             marquee_enabled: false,
             tray_enabled: true,
-            max_history: 1000,
+            max_history: 2000,
             toast_info_secs: 10,
             toast_warning_secs: 10,
             toast_critical_secs: 0,
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NotificationHandlingConfig {
+    pub enabled: bool,
+    pub default_rule_initialized: bool,
+    pub default_cli_id: Option<String>,
+    pub terminal: String,
+    pub rules: Vec<NotificationHandlingRule>,
+    pub project_mappings: Vec<NotificationProjectMapping>,
+}
+
+impl Default for NotificationHandlingConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            default_rule_initialized: true,
+            default_cli_id: None,
+            terminal: "system".into(),
+            rules: vec![NotificationHandlingRule {
+                id: "default-deepreivew".into(),
+                name: "deepReview".into(),
+                enabled: true,
+                source: None,
+                project: None,
+                event_type: None,
+                tags: vec!["deepReview".into()],
+                cli_id: String::new(),
+                prompt_template: String::new(),
+            }],
+            project_mappings: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NotificationHandlingRule {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    pub source: Option<String>,
+    pub project: Option<String>,
+    pub event_type: Option<String>,
+    pub tags: Vec<String>,
+    pub cli_id: String,
+    pub prompt_template: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NotificationProjectMapping {
+    pub source: String,
+    pub project: String,
+    pub path: String,
+    pub last_used_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -518,8 +577,6 @@ pub struct ServerConfig {
     #[serde(skip_serializing)]
     pub server_url: String,
     #[serde(skip_serializing)]
-    pub api_token: String,
-    #[serde(skip_serializing)]
     pub auth_method: ServerAuthMethod,
     #[serde(skip_serializing)]
     pub device_id: String,
@@ -539,8 +596,7 @@ impl Default for ServerConfig {
             push_provider: "firebase".into(),
             push_token: String::new(),
             server_url: String::new(),
-            api_token: String::new(),
-            auth_method: ServerAuthMethod::Token,
+            auth_method: ServerAuthMethod::Basic,
             device_id: String::new(),
             ws_token: String::new(),
             username: String::new(),
@@ -555,13 +611,12 @@ pub struct ServerEndpoint {
     pub id: String,
     /// Alert server base URL, e.g. "wss://alert.example.com" or "wss://192.168.1.10:3930".
     pub server_url: String,
-    /// User-level API token issued by this server (docs/protocol-v1.md).
-    pub api_token: String,
     /// Authentication flow advertised by this server.
     pub auth_method: ServerAuthMethod,
     /// Device credentials obtained from the WSS register_device exchange. Empty = not registered.
     pub device_id: String,
     pub ws_token: String,
+    pub ws_token_expires_at: String,
     /// Optional user profile returned during device registration.
     pub username: String,
     pub display_name: String,
@@ -575,10 +630,10 @@ impl Default for ServerEndpoint {
         Self {
             id: String::new(),
             server_url: String::new(),
-            api_token: String::new(),
-            auth_method: ServerAuthMethod::Token,
+            auth_method: ServerAuthMethod::Basic,
             device_id: String::new(),
             ws_token: String::new(),
+            ws_token_expires_at: String::new(),
             username: String::new(),
             display_name: String::new(),
             tls_ca_pem: String::new(),

@@ -35,9 +35,18 @@ export function useNotifications(limit = 100) {
         event.id === event_id ? { ...event, device_state } : event,
       ));
     });
+    const unlistenHandling = onEvent<{
+      event_id: string;
+      handling_state: NonNullable<NotificationEvent["handling_state"]>;
+    }>("notification-handling-state", ({ event_id, handling_state }) => {
+      setNotifications((prev) => prev.map((event) =>
+        event.id === event_id ? { ...event, handling_state } : event,
+      ));
+    });
     return () => {
       unlisten.then((fn) => fn());
       unlistenState.then((fn) => fn());
+      unlistenHandling.then((fn) => fn());
     };
   }, [refresh, limit]);
 

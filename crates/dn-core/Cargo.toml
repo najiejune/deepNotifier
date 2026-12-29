@@ -2,6 +2,7 @@
 name = "dn-core"
 version = "0.2.3"
 description = "Shared notification models and client-server protocol types for deepNotifier"
+license-file = "../../LICENSE"
 edition = "2021"
 
 [dependencies]

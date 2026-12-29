@@ -7,8 +7,8 @@ import { WebSocketServer, WebSocket } from "ws";
 
 const clients = new Map();
 const devices = new Map();
-const authMethod = () => process.env.DEMO_AUTH_METHOD === "basic" ? "basic" : "token";
 const now = () => new Date().toISOString();
+const wsTokenExpiry = () => new Date(Date.now() + 3600_000).toISOString();
 
 async function readJson(request) {
   let text = "";
@@ -64,41 +64,39 @@ server.on("upgrade", (request, socket, head) => {
     let authenticated = false;
     let registered = false;
     if (token) {
-      const deviceId = devices.get(token);
-      if (!deviceId) {
+      const device = devices.get(token);
+      if (!device || Date.parse(device.expiresAt) <= Date.now()) {
         error(client, "", "unauthorized", "invalid ws_token");
         client.close();
         return;
       }
-      clients.set(client, deviceId);
+      clients.set(client, device.deviceId);
       registered = true;
       send(client, hello());
     } else {
-      send(client, { v: 1, type: "auth_required", method: authMethod() });
+      send(client, { v: 1, type: "auth_required", method: "basic" });
     }
     const heartbeat = setInterval(() => send(client, { v: 1, type: "ping", ts: Math.floor(Date.now() / 1000) }), 25000);
     client.on("message", (data) => {
       let message;
       try { message = JSON.parse(data.toString()); } catch { return error(client, "", "invalid_request", "invalid JSON"); }
       if (message.type === "authenticate") {
-        const valid = (message.method === "token" && message.api_token) ||
-          (message.method === "basic" && message.username && message.password);
-        if (!valid || message.method !== authMethod()) return error(client, message.request_id, "unauthorized", "invalid credentials");
+        const valid = message.method === "basic" && message.username && message.password;
+        if (!valid) return error(client, message.request_id, "unauthorized", "invalid credentials");
         authenticated = true;
-        const result = { v: 1, type: "authenticated", request_id: message.request_id };
-        if (message.method === "basic") result.api_token = "demo-api-token";
-        return send(client, result);
+        return send(client, { v: 1, type: "authenticated", request_id: message.request_id });
       }
       if (message.type === "register_device") {
         if (!authenticated) return error(client, message.request_id, "unauthorized", "authenticate first");
         const deviceId = `dev_${randomUUID()}`;
         const wsToken = `wst_${randomUUID()}`;
-        devices.set(wsToken, deviceId);
+        const expiresAt = wsTokenExpiry();
+        devices.set(wsToken, { deviceId, expiresAt });
         clients.set(client, deviceId);
         registered = true;
         send(client, {
           v: 1, type: "device_registered", request_id: message.request_id,
-          device_id: deviceId, ws_token: wsToken,
+          device_id: deviceId, ws_token: wsToken, ws_token_expires_at: expiresAt,
           user: { username: "demo-user", display_name: "Demo User" },
         });
         send(client, hello());
@@ -124,5 +122,5 @@ server.on("upgrade", (request, socket, head) => {
 });
 
 server.listen(3930, "0.0.0.0", () => {
-  console.log(`WSS protocol demo listening on :3930; add TLS in front; authentication: ${authMethod()}`);
+  console.log("WSS protocol demo listening on :3930; add TLS in front; authentication: basic");
 });

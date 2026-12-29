@@ -2,7 +2,7 @@ import { cn } from "@/lib/cn";
 import { SelectHTMLAttributes } from "react";
 
 interface SelectProps extends SelectHTMLAttributes<HTMLSelectElement> {
-  options: { value: string; label: string }[];
+  options: { value: string; label: string; disabled?: boolean }[];
 }
 
 export function Select({ options, className, ...props }: SelectProps) {
@@ -17,7 +17,7 @@ export function Select({ options, className, ...props }: SelectProps) {
       {...props}
     >
       {options.map((o) => (
-        <option key={o.value} value={o.value}>
+        <option key={o.value} value={o.value} disabled={o.disabled}>
           {o.label}
         </option>
       ))}

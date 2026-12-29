@@ -448,6 +448,9 @@ mod tests {
             pid: None,
             todo: None,
             expires_at: None,
+            project: None,
+            handling_prompt: None,
+            handling_state: None,
             device_state: None,
             styles: None,
         };

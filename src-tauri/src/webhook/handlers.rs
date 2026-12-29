@@ -1,6 +1,7 @@
 use axum::extract::State;
 use axum::http::HeaderMap;
 use axum::Json;
+use dn_core::NotificationProject;
 use serde_json::Value;
 use std::sync::Arc;
 #[cfg(desktop)]
@@ -189,6 +190,13 @@ fn parse_github_event(event_type: &str, payload: &Value) -> NotificationEvent {
         pid: None,
         todo: None,
         expires_at: None,
+        project: Some(NotificationProject {
+            name: repo.rsplit('/').next().map(String::from),
+            source_id: Some(repo.to_string()),
+            path: None,
+        }),
+        handling_prompt: None,
+        handling_state: None,
         device_state: None,
         styles: None,
     }
@@ -275,6 +283,13 @@ fn parse_gitlab_event(event_type: &str, payload: &Value) -> NotificationEvent {
         pid: None,
         todo: None,
         expires_at: None,
+        project: Some(NotificationProject {
+            name: project.rsplit('/').next().map(String::from),
+            source_id: Some(project.to_string()),
+            path: None,
+        }),
+        handling_prompt: None,
+        handling_state: None,
         device_state: None,
         styles: None,
     }

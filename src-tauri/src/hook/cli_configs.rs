@@ -255,7 +255,7 @@ pub fn all_cli_metas() -> Vec<CliMeta> {
     ]
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, test))]
 fn binary_in_directories(
     binary: &str,
     directories: &[PathBuf],
@@ -277,7 +277,7 @@ fn binary_in_directories(
 }
 
 #[cfg(windows)]
-fn binary_on_path(binary: &str, project_dir: &Path) -> bool {
+pub fn resolve_binary_on_path(binary: &str, project_dir: &Path) -> Option<PathBuf> {
     let path_extensions = std::env::var_os("PATHEXT")
         .unwrap_or_else(|| ".COM;.EXE;.BAT;.CMD".into())
         .to_string_lossy()
@@ -294,11 +294,30 @@ fn binary_on_path(binary: &str, project_dir: &Path) -> bool {
                 .flatten(),
         )
         .collect::<Vec<_>>();
-    binary_in_directories(binary, &directories, &path_extensions)
+    let mut candidates = vec![std::ffi::OsString::from(binary)];
+    if Path::new(binary).extension().is_none() {
+        candidates.extend(path_extensions.iter().map(|extension| {
+            let mut candidate = std::ffi::OsString::from(binary);
+            candidate.push(extension);
+            candidate
+        }));
+    }
+    directories.iter().find_map(|directory| {
+        candidates.iter().find_map(|candidate| {
+            let path = directory.join(candidate);
+            path.is_file()
+                .then(|| std::fs::canonicalize(&path).unwrap_or(path))
+        })
+    })
+}
+
+#[cfg(windows)]
+fn binary_on_path(binary: &str, project_dir: &Path) -> bool {
+    resolve_binary_on_path(binary, project_dir).is_some()
 }
 
 #[cfg(not(windows))]
-fn binary_on_path(binary: &str, _project_dir: &Path) -> bool {
+pub fn resolve_binary_on_path(binary: &str, _project_dir: &Path) -> Option<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
 
     std::env::var_os("PATH")
@@ -306,14 +325,24 @@ fn binary_on_path(binary: &str, _project_dir: &Path) -> bool {
         .map(std::env::split_paths)
         .into_iter()
         .flatten()
-        .any(|directory| {
+        .find_map(|directory| {
             let candidate = directory.join(binary);
-            candidate.is_file()
-                && candidate
-                    .metadata()
-                    .map(|metadata| metadata.permissions().mode() & 0o111 != 0)
-                    .unwrap_or(false)
+            candidate
+                .is_file()
+                .then(|| {
+                    candidate
+                        .metadata()
+                        .ok()
+                        .filter(|metadata| metadata.permissions().mode() & 0o111 != 0)
+                        .map(|_| std::fs::canonicalize(&candidate).unwrap_or(candidate))
+                })
+                .flatten()
         })
+}
+
+#[cfg(not(windows))]
+fn binary_on_path(binary: &str, project_dir: &Path) -> bool {
+    resolve_binary_on_path(binary, project_dir).is_some()
 }
 
 /// Check if a CLI tool appears to be installed.

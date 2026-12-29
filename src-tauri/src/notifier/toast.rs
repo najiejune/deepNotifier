@@ -88,6 +88,7 @@ impl ToastItem {
 
 static LAST_STATE: OnceLock<RwLock<Option<ToastSnapshot>>> = OnceLock::new();
 static DETAIL_EVENT: OnceLock<RwLock<Option<NotificationEvent>>> = OnceLock::new();
+const DETAIL_WINDOW_LABEL: &str = "notification-detail";
 const DETAIL_WIDTH_LOGICAL: f64 = 720.0;
 const DETAIL_MIN_HEIGHT_LOGICAL: f64 = 180.0;
 const DETAIL_MAX_HEIGHT_LOGICAL: f64 = 520.0;
@@ -350,19 +351,14 @@ fn clear_snapshot() {
 }
 
 /// Push the snapshot to the toast window, placing it at the primary monitor's
-/// bottom-right corner when there are cards, parking it off-screen when empty.
+/// bottom-right corner when there are cards. Empty cards stay parked while a
+/// detail is open so activation does not move a window before the detail shows.
 fn broadcast(app_handle: &tauri::AppHandle, snapshot: &ToastSnapshot) {
     store_snapshot(snapshot);
     let Some(window) = app_handle.get_webview_window("toast") else {
         tracing::warn!("Toast window not found, dropping broadcast");
         return;
     };
-    if detail_is_open() {
-        if let Err(error) = window.emit("toast-state", snapshot) {
-            tracing::warn!(%error, "Failed to emit toast state while detail is open");
-        }
-        return;
-    }
     let count = snapshot.toasts.len();
     if count > 0 {
         place_bottom_right(&window, &snapshot.toasts);
@@ -373,7 +369,7 @@ fn broadcast(app_handle: &tauri::AppHandle, snapshot: &ToastSnapshot) {
     if let Err(error) = window.emit("toast-state", snapshot) {
         tracing::warn!(%error, count, "Failed to emit toast state");
     }
-    if count == 0 {
+    if should_park_empty_toast(count, detail_is_open()) {
         crate::notifier::marquee::park_marquee_window(&window);
     }
 }
@@ -498,7 +494,7 @@ pub fn enqueue_cli_hook(
     ensure_scheduler(app_handle);
 }
 
-fn dismiss_and_broadcast(app_handle: &tauri::AppHandle, id: u64) -> Option<ToastItem> {
+fn dismiss(id: u64) -> (Option<ToastItem>, ToastSnapshot) {
     let (removed, snapshot) = {
         let mut q = queue_lock().lock().unwrap();
         let removed = q.dismiss_item(id);
@@ -512,6 +508,11 @@ fn dismiss_and_broadcast(app_handle: &tauri::AppHandle, id: u64) -> Option<Toast
         detail_open = detail_is_open(),
         "Toast dismissed"
     );
+    (removed, snapshot)
+}
+
+fn dismiss_and_broadcast(app_handle: &tauri::AppHandle, id: u64) -> Option<ToastItem> {
+    let (removed, snapshot) = dismiss(id);
     if removed.is_some() {
         broadcast(app_handle, &snapshot);
     }
@@ -520,6 +521,7 @@ fn dismiss_and_broadcast(app_handle: &tauri::AppHandle, id: u64) -> Option<Toast
 
 #[tauri::command]
 pub fn toast_dismiss(app_handle: tauri::AppHandle, id: u64) {
+    tracing::info!(toast_id = id, "Toast close button clicked");
     if let Some(item) = dismiss_and_broadcast(&app_handle, id) {
         if let Some(event) = item.event {
             crate::mobile::submit_notification_feedback(
@@ -565,7 +567,7 @@ fn place_notification_detail_with_height(window: &tauri::WebviewWindow, height: 
 
 #[tauri::command]
 pub fn notification_detail_resize(window: tauri::WebviewWindow, height: f64) {
-    if window.label() != "toast" || !height.is_finite() {
+    if window.label() != DETAIL_WINDOW_LABEL || !height.is_finite() {
         tracing::warn!(
             window = window.label(),
             height,
@@ -586,6 +588,17 @@ pub fn notification_detail_resize(window: tauri::WebviewWindow, height: f64) {
     }
 }
 
+fn resume_toast_after_detail(app_handle: &tauri::AppHandle) {
+    let (snapshot, has_work) = {
+        let queue = queue_lock().lock().unwrap();
+        (queue.snapshot(), !queue.is_idle())
+    };
+    broadcast(app_handle, &snapshot);
+    if has_work {
+        ensure_scheduler(app_handle);
+    }
+}
+
 #[tauri::command]
 pub fn notification_detail_close(app_handle: tauri::AppHandle) {
     let previous_event_id = DETAIL_EVENT.get().and_then(|lock| {
@@ -599,37 +612,76 @@ pub fn notification_detail_close(app_handle: tauri::AppHandle) {
         }
     }
     tracing::info!(?previous_event_id, "Notification detail close requested");
-    if let Some(window) = app_handle.get_webview_window("toast") {
-        if let Err(error) = window.set_focusable(false) {
-            tracing::warn!(%error, "Failed to make toast window unfocusable");
-        }
+    if let Some(window) = app_handle.get_webview_window(DETAIL_WINDOW_LABEL) {
         if let Err(error) = window.emit("notification-detail-closed", ()) {
             tracing::warn!(%error, "Failed to emit notification detail closed");
         }
-    } else {
-        tracing::warn!("Toast window not found while closing notification detail");
+        if let Err(error) = window.hide() {
+            tracing::warn!(%error, "Failed to hide notification detail window");
+        }
     }
-    let (snapshot, has_work) = {
-        let queue = queue_lock().lock().unwrap();
-        (queue.snapshot(), !queue.is_idle())
-    };
-    broadcast(&app_handle, &snapshot);
-    if has_work {
-        ensure_scheduler(&app_handle);
+    resume_toast_after_detail(&app_handle);
+}
+
+pub fn prepare_notification_detail_window(app_handle: &tauri::AppHandle) {
+    if let Err(error) = notification_detail_window(app_handle) {
+        tracing::error!(%error, "Failed to prepare notification detail window");
     }
 }
 
+fn notification_detail_window(
+    app_handle: &tauri::AppHandle,
+) -> Result<tauri::WebviewWindow, tauri::Error> {
+    if let Some(window) = app_handle.get_webview_window(DETAIL_WINDOW_LABEL) {
+        return Ok(window);
+    }
+    let window = tauri::WebviewWindowBuilder::new(
+        app_handle,
+        DETAIL_WINDOW_LABEL,
+        tauri::WebviewUrl::App("src/toast/toast.html".into()),
+    )
+    .title("")
+    .inner_size(DETAIL_WIDTH_LOGICAL, DETAIL_MIN_HEIGHT_LOGICAL)
+    .center()
+    .decorations(false)
+    .transparent(true)
+    .shadow(false)
+    .always_on_top(true)
+    .skip_taskbar(true)
+    .visible(false)
+    .focusable(true)
+    .resizable(false)
+    .build()?;
+    strip_window_frame(&window);
+
+    let handle = app_handle.clone();
+    window.on_window_event(move |event| {
+        if matches!(event, tauri::WindowEvent::Destroyed) {
+            if let Some(lock) = DETAIL_EVENT.get() {
+                if let Ok(mut current) = lock.write() {
+                    *current = None;
+                }
+            }
+            resume_toast_after_detail(&handle);
+        }
+    });
+    Ok(window)
+}
+
 fn open_notification_detail(app_handle: &tauri::AppHandle, event: &NotificationEvent) {
+    let window = match notification_detail_window(app_handle) {
+        Ok(window) => window,
+        Err(error) => {
+            tracing::warn!(event_id = %event.id, %error, "Failed to create notification detail window");
+            return;
+        }
+    };
     let lock = DETAIL_EVENT.get_or_init(|| RwLock::new(None));
     if let Ok(mut current) = lock.write() {
         *current = Some(event.clone());
     }
     tracing::info!(event_id = %event.id, "Notification detail state opened");
 
-    let Some(window) = app_handle.get_webview_window("toast") else {
-        tracing::warn!(event_id = %event.id, "Toast window not found, cannot show notification detail");
-        return;
-    };
     if let Err(error) = window.set_focusable(true) {
         tracing::warn!(%error, "Failed to make notification detail focusable");
     }
@@ -638,22 +690,25 @@ fn open_notification_detail(app_handle: &tauri::AppHandle, event: &NotificationE
     }
 }
 
-/// Card body clicked: dismiss it and switch the toast window to detail mode.
+/// Card body clicked: dismiss it and open an independent notification detail window.
 /// CLI installation reminders open their requested settings page instead.
 #[tauri::command]
 pub fn toast_activate(app_handle: tauri::AppHandle, id: u64) {
-    if let Some(item) = dismiss_and_broadcast(&app_handle, id) {
+    tracing::info!(toast_id = id, "Toast body clicked");
+    let (removed, snapshot) = dismiss(id);
+    if let Some(item) = removed {
         if let Some(event) = item.event {
+            open_notification_detail(&app_handle, &event);
             crate::mobile::submit_notification_feedback(
                 &app_handle,
-                event.id.clone(),
+                event.id,
                 dn_core::NotificationFeedbackAction::Opened,
             );
-            open_notification_detail(&app_handle, &event);
         }
         if let Some(ToastAction::CliHook { cli_ids, .. }) = item.action {
             crate::hook::discovery::open_settings(&app_handle, cli_ids);
         }
+        broadcast(&app_handle, &snapshot);
     }
 }
 
@@ -699,6 +754,10 @@ pub async fn toast_preview(
         durations,
     );
     Ok(())
+}
+
+fn should_park_empty_toast(count: usize, detail_open: bool) -> bool {
+    count == 0 && !detail_open
 }
 
 fn should_park_idle(detail_open: bool, has_work: bool) -> bool {
@@ -915,6 +974,9 @@ mod tests {
             pid: None,
             todo: None,
             expires_at: None,
+            project: None,
+            handling_prompt: None,
+            handling_state: None,
             device_state: None,
             styles: None,
         };
@@ -955,6 +1017,14 @@ mod tests {
         // Sticky never expires.
         assert!(!q.expire(now + Duration::from_secs(3600)));
         assert_eq!(visible_titles(&q), vec!["sticky"]);
+    }
+
+    #[test]
+    fn empty_toast_stays_in_place_while_detail_is_open() {
+        assert!(should_park_empty_toast(0, false));
+        assert!(!should_park_empty_toast(0, true));
+        assert!(!should_park_empty_toast(1, false));
+        assert!(!should_park_empty_toast(1, true));
     }
 
     #[test]

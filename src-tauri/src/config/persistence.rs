@@ -28,6 +28,7 @@ pub fn embedded_default() -> AppConfig {
             migrate_notification_mode(&mut config);
             migrate_legacy_todo(&mut config);
             migrate_legacy_server(&mut config);
+            migrate_default_notification_handling_rule(&mut config);
             config
         }
         Err(e) => {
@@ -49,6 +50,33 @@ fn merge_new_cli_tools(config: &mut AppConfig) {
             config.hook.cli_tools.push(tool);
         }
     }
+}
+
+fn migrate_default_notification_handling_rule(config: &mut AppConfig) -> bool {
+    let handling = &mut config.notification_handling;
+    let mut changed = false;
+    if !handling.default_rule_initialized {
+        if handling.rules.is_empty() {
+            handling.rules = crate::config::schema::NotificationHandlingConfig::default().rules;
+        }
+        handling.default_rule_initialized = true;
+        changed = true;
+    }
+    if let Some(rule) = handling
+        .rules
+        .iter_mut()
+        .find(|rule| rule.id == "default-deepreivew")
+    {
+        if rule.name == "deepReivew" {
+            rule.name = "deepReview".into();
+            changed = true;
+        }
+        if rule.tags.len() == 1 && rule.tags[0] == "deepReivew" {
+            rule.tags[0] = "deepReview".into();
+            changed = true;
+        }
+    }
+    changed
 }
 
 fn migrate_notification_mode(config: &mut AppConfig) -> bool {
@@ -144,7 +172,6 @@ fn migrate_legacy_server(config: &mut AppConfig) -> bool {
         server.endpoints.push(ServerEndpoint {
             id: uuid::Uuid::new_v4().to_string(),
             server_url,
-            api_token: std::mem::take(&mut server.api_token),
             auth_method: server.auth_method,
             device_id: std::mem::take(&mut server.device_id),
             ws_token: std::mem::take(&mut server.ws_token),
@@ -153,7 +180,6 @@ fn migrate_legacy_server(config: &mut AppConfig) -> bool {
             ..ServerEndpoint::default()
         });
     } else {
-        server.api_token.clear();
         server.device_id.clear();
         server.ws_token.clear();
         server.username.clear();
@@ -173,7 +199,8 @@ pub fn load_or_create(config_dir: &Path) -> AppConfig {
                     let mode_migrated = migrate_notification_mode(&mut config);
                     let todo_migrated = migrate_legacy_todo(&mut config);
                     let server_migrated = migrate_legacy_server(&mut config);
-                    if todo_migrated || mode_migrated || server_migrated {
+                    let handling_migrated = migrate_default_notification_handling_rule(&mut config);
+                    if todo_migrated || mode_migrated || server_migrated || handling_migrated {
                         save(config_dir, &config);
                     }
                     return config;
@@ -203,17 +230,16 @@ pub fn load_or_create(config_dir: &Path) -> AppConfig {
     config
 }
 
+pub fn try_save(config_dir: &Path, config: &AppConfig) -> Result<(), String> {
+    let content = toml::to_string_pretty(config)
+        .map_err(|error| format!("failed to serialize config: {error}"))?;
+    std::fs::write(config_dir.join("config.toml"), content)
+        .map_err(|error| format!("failed to save config: {error}"))
+}
+
 pub fn save(config_dir: &Path, config: &AppConfig) {
-    let config_path = config_dir.join("config.toml");
-    match toml::to_string_pretty(config) {
-        Ok(content) => {
-            if let Err(e) = std::fs::write(&config_path, content) {
-                tracing::error!("Failed to save config: {}", e);
-            }
-        }
-        Err(e) => {
-            tracing::error!("Failed to serialize config: {}", e);
-        }
+    if let Err(error) = try_save(config_dir, config) {
+        tracing::error!("{error}");
     }
 }
 
@@ -320,7 +346,6 @@ max_history = 100
             r#"
 [server]
 server_url = "https://alert.example.com"
-api_token = "user-token"
 device_id = "device-1"
 ws_token = "ws-secret"
 push_token = "fcm-token"
@@ -338,7 +363,6 @@ push_port = 4000
         let endpoint = &config.server.endpoints[0];
         assert!(!endpoint.id.is_empty());
         assert_eq!(endpoint.server_url, "https://alert.example.com");
-        assert_eq!(endpoint.api_token, "user-token");
         assert_eq!(endpoint.device_id, "device-1");
         assert_eq!(endpoint.ws_token, "ws-secret");
         assert_eq!(endpoint.username, "alice");
@@ -354,6 +378,27 @@ push_port = 4000
         assert_eq!(config.marquee.tracks, 2);
         assert!(!config.general.run_on_startup || config.general.run_on_startup);
         // no panic
+    }
+
+    #[test]
+    fn legacy_api_token_is_ignored_and_never_written_back() {
+        let config: AppConfig = toml::from_str(
+            r#"
+[[server.endpoints]]
+id = "legacy"
+server_url = "wss://alert.example.com"
+auth_method = "basic"
+api_token = "legacy-user-token"
+device_id = "device-1"
+ws_token = "ws-secret"
+ws_token_expires_at = "2027-01-01T00:00:00Z"
+"#,
+        )
+        .expect("legacy config must parse");
+        assert_eq!(config.server.endpoints[0].ws_token, "ws-secret");
+        let encoded = toml::to_string_pretty(&config).expect("serialize config");
+        assert!(!encoded.contains("api_token"));
+        assert!(!encoded.contains("legacy-user-token"));
     }
 
     #[test]
@@ -403,5 +448,97 @@ push_port = 4000
         assert_eq!(config.todo.push_port, 3928);
         // Invalid TOML is an error (build.rs rejects it at compile time)
         assert!(parse_embedded("[not valid").is_err());
+    }
+}
+
+#[cfg(test)]
+mod notification_handling_tests {
+    use super::*;
+    use crate::config::schema::{NotificationHandlingRule, NotificationProjectMapping};
+
+    #[test]
+    fn default_handling_rule_matches_deepreview_and_lets_user_choose_cli() {
+        let config = AppConfig::default();
+        assert_eq!(config.notification_handling.rules.len(), 1);
+        let rule = &config.notification_handling.rules[0];
+        assert_eq!(rule.tags, ["deepReview"]);
+        assert!(rule.enabled);
+        assert!(rule.cli_id.is_empty());
+        assert!(rule.source.is_none());
+        assert!(rule.project.is_none());
+        assert!(rule.event_type.is_none());
+    }
+
+    #[test]
+    fn misspelled_built_in_rule_is_migrated() {
+        let mut config = AppConfig::default();
+        let rule = &mut config.notification_handling.rules[0];
+        rule.name = "deepReivew".into();
+        rule.tags = vec!["deepReivew".into()];
+        rule.cli_id = "codex".into();
+
+        assert!(migrate_default_notification_handling_rule(&mut config));
+        let rule = &config.notification_handling.rules[0];
+        assert_eq!(rule.name, "deepReview");
+        assert_eq!(rule.tags, ["deepReview"]);
+        assert_eq!(rule.cli_id, "codex");
+        assert!(!migrate_default_notification_handling_rule(&mut config));
+    }
+
+    #[test]
+    fn default_rule_migration_runs_once_and_preserves_custom_rules() {
+        let mut config = AppConfig::default();
+        config.notification_handling.rules.clear();
+        config.notification_handling.default_rule_initialized = false;
+        assert!(migrate_default_notification_handling_rule(&mut config));
+        assert_eq!(config.notification_handling.rules.len(), 1);
+        assert!(config.notification_handling.default_rule_initialized);
+
+        config.notification_handling.rules.clear();
+        assert!(!migrate_default_notification_handling_rule(&mut config));
+        assert!(config.notification_handling.rules.is_empty());
+
+        let mut custom = AppConfig::default();
+        custom.notification_handling.rules[0].id = "custom".into();
+        custom.notification_handling.default_rule_initialized = false;
+        assert!(migrate_default_notification_handling_rule(&mut custom));
+        assert_eq!(custom.notification_handling.rules.len(), 1);
+        assert_eq!(custom.notification_handling.rules[0].id, "custom");
+    }
+
+    #[test]
+    fn handling_rules_and_project_mappings_roundtrip() {
+        let mut config = AppConfig::default();
+        config.notification_handling.rules.clear();
+        config.notification_handling.default_cli_id = Some("codex".into());
+        config
+            .notification_handling
+            .rules
+            .push(NotificationHandlingRule {
+                id: "rule-1".into(),
+                name: "CI".into(),
+                enabled: true,
+                source: Some("github".into()),
+                project: Some("deepNotifier".into()),
+                event_type: Some("ci.failed".into()),
+                tags: vec!["ci-failure".into()],
+                cli_id: "codex".into(),
+                prompt_template: "Fix {{project}}".into(),
+            });
+        config
+            .notification_handling
+            .project_mappings
+            .push(NotificationProjectMapping {
+                source: "github".into(),
+                project: "najiejune/deepNotifier".into(),
+                path: "E:/GoProject/deepNotifier".into(),
+                last_used_at: "2026-12-24T00:00:00Z".into(),
+            });
+        let encoded = toml::to_string_pretty(&config).unwrap();
+        let decoded: AppConfig = toml::from_str(&encoded).unwrap();
+        assert_eq!(decoded.notification_handling.rules.len(), 1);
+        assert_eq!(decoded.notification_handling.rules[0].tags, ["ci-failure"]);
+        assert_eq!(decoded.notification_handling.project_mappings.len(), 1);
+        assert!(decoded.notification_handling.enabled);
     }
 }

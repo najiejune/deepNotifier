@@ -98,18 +98,10 @@ async fn test_ws(
             };
             let responses = match message {
                 ClientMessage::Authenticate { request_id, .. } => {
-                    vec![ServerMessage::Authenticated {
-                        v: 1,
-                        request_id,
-                        api_token: (auth_method == ServerAuthMethod::Basic)
-                            .then(|| "basic-api-token".into()),
-                    }]
+                    vec![ServerMessage::Authenticated { v: 1, request_id }]
                 }
                 ClientMessage::RegisterDevice { request_id, .. } => {
-                    let name = match auth_method {
-                        ServerAuthMethod::Token => "token",
-                        ServerAuthMethod::Basic => "basic",
-                    };
+                    let name = "basic";
                     vec![
                         ServerMessage::DeviceRegistered {
                             v: 1,
@@ -117,6 +109,9 @@ async fn test_ws(
                             registration: RegisterDeviceResponse {
                                 device_id: format!("{name}-device"),
                                 ws_token: format!("{name}-ws-token"),
+                                ws_token_expires_at: (chrono::Utc::now()
+                                    + chrono::Duration::hours(1))
+                                .to_rfc3339(),
                                 user: Some(UserInfo {
                                     username: format!("{name}-user"),
                                     display_name: Some(format!("{name} display")),
@@ -240,7 +235,7 @@ async fn feedback_ws(
         } else {
             ServerMessage::AuthRequired {
                 v: 1,
-                method: ServerAuthMethod::Token,
+                method: ServerAuthMethod::Basic,
                 reason: None,
             }
         };
@@ -260,11 +255,7 @@ async fn feedback_ws(
             state.received.lock().await.push(message.clone());
             let responses = match message {
                 ClientMessage::Authenticate { request_id, .. } => {
-                    vec![ServerMessage::Authenticated {
-                        v: 1,
-                        request_id,
-                        api_token: None,
-                    }]
+                    vec![ServerMessage::Authenticated { v: 1, request_id }]
                 }
                 ClientMessage::RegisterDevice { request_id, .. } => {
                     vec![
@@ -274,6 +265,9 @@ async fn feedback_ws(
                             registration: RegisterDeviceResponse {
                                 device_id: "token-device".into(),
                                 ws_token: "token-ws-token".into(),
+                                ws_token_expires_at: (chrono::Utc::now()
+                                    + chrono::Duration::hours(1))
+                                .to_rfc3339(),
                                 user: None,
                             },
                         },
@@ -321,6 +315,243 @@ async fn spawn_feedback_server() -> (TestServer, Arc<Mutex<Vec<ClientMessage>>>)
         .route("/api/v1/ws", get(feedback_ws))
         .with_state(state);
     (spawn_tls_router(app), received)
+}
+
+#[derive(Clone)]
+struct RotationServerState {
+    outgoing: Arc<Vec<ServerMessage>>,
+    received: Arc<Mutex<Vec<ClientMessage>>>,
+}
+
+async fn rotation_ws(
+    State(state): State<RotationServerState>,
+    upgrade: WebSocketUpgrade,
+) -> Response {
+    upgrade.on_upgrade(move |mut socket| async move {
+        let hello = ServerMessage::Hello {
+            v: 1,
+            server_time: chrono::Utc::now().to_rfc3339(),
+            missed_events: 0,
+            capabilities: Vec::new(),
+        };
+        if socket
+            .send(Message::Text(serde_json::to_string(&hello).unwrap().into()))
+            .await
+            .is_err()
+        {
+            return;
+        }
+        for message in state.outgoing.iter() {
+            if socket
+                .send(Message::Text(
+                    serde_json::to_string(message).unwrap().into(),
+                ))
+                .await
+                .is_err()
+            {
+                return;
+            }
+        }
+        while let Some(Ok(Message::Text(text))) = socket.next().await {
+            if let Ok(message) = serde_json::from_str::<ClientMessage>(&text) {
+                state.received.lock().await.push(message);
+            }
+        }
+    })
+}
+
+async fn spawn_rotation_server(
+    outgoing: Vec<ServerMessage>,
+) -> (TestServer, Arc<Mutex<Vec<ClientMessage>>>) {
+    let state = RotationServerState {
+        outgoing: Arc::new(outgoing),
+        received: Arc::new(Mutex::new(Vec::new())),
+    };
+    let received = state.received.clone();
+    let app = Router::new()
+        .route("/api/v1/ws", get(rotation_ws))
+        .with_state(state);
+    (spawn_tls_router(app), received)
+}
+
+fn rotated(rotation_id: &str, token: &str, expires_at: String) -> ServerMessage {
+    ServerMessage::WsTokenRotated {
+        v: 1,
+        rotation_id: rotation_id.into(),
+        ws_token: token.into(),
+        expires_at,
+        old_token_grace_seconds: 30,
+    }
+}
+
+fn rotation_endpoint(server: &TestServer) -> crate::config::schema::ServerEndpoint {
+    crate::config::schema::ServerEndpoint {
+        id: "server".into(),
+        server_url: server.url.clone(),
+        device_id: "device".into(),
+        ws_token: "old-ws-token".into(),
+        ws_token_expires_at: (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339(),
+        tls_ca_pem: server.ca_pem.clone(),
+        ..Default::default()
+    }
+}
+
+#[derive(Clone, Default)]
+struct LogCapture(Arc<std::sync::Mutex<Vec<u8>>>);
+
+struct LogWriter(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogWriter {
+    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buffer);
+        Ok(buffer.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogCapture {
+    type Writer = LogWriter;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        LogWriter(self.0.clone())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ws_token_rotation_persists_acknowledges_duplicates_and_rejects_invalid_messages() {
+    let config_dir = std::env::current_dir()
+        .unwrap()
+        .join("target/test-temp")
+        .join(uuid::Uuid::new_v4().to_string());
+    std::fs::create_dir_all(&config_dir).unwrap();
+    let future = || (chrono::Utc::now() + chrono::Duration::hours(2)).to_rfc3339();
+    let expired = (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+    let duplicate_expiry = future();
+    let (server, received) = spawn_rotation_server(vec![
+        rotated("rotation-1", "new-ws-token", duplicate_expiry.clone()),
+        rotated("rotation-1", "new-ws-token", duplicate_expiry),
+        rotated("empty-token", "", future()),
+        rotated("", "ignored-ws-token", future()),
+        rotated("expired", "expired-ws-token", expired),
+        rotated("bad-time", "bad-time-ws-token", "not-a-time".into()),
+        rotated("rotation-2", "final-ws-token", future()),
+    ])
+    .await;
+    let state = test_state(&config_dir);
+    state
+        .config
+        .write()
+        .await
+        .server
+        .endpoints
+        .push(rotation_endpoint(&server));
+    let app = tauri::test::mock_app();
+    tokio::task::block_in_place(|| managed(&app, &state).unwrap());
+    let conn = get_conn(&app.handle()).unwrap();
+    let current_endpoint = endpoint(&conn, "server").await.unwrap();
+    let stream = open_ws(&current_endpoint, &current_endpoint.ws_token)
+        .await
+        .unwrap();
+    let (_stop_tx, mut stop) = tokio::sync::oneshot::channel();
+    let logs = LogCapture::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::INFO)
+        .with_writer(logs.clone())
+        .finish();
+    tracing::subscriber::with_default(subscriber, || async {
+        let _ = tokio::time::timeout(
+            Duration::from_millis(750),
+            run_session(&conn, "server", stream, &mut stop),
+        )
+        .await;
+    })
+    .await;
+
+    let endpoint = endpoint(&conn, "server").await.unwrap();
+    assert_eq!(endpoint.ws_token, "final-ws-token");
+    let persisted: AppConfig =
+        toml::from_str(&std::fs::read_to_string(config_dir.join("config.toml")).unwrap()).unwrap();
+    assert_eq!(persisted.server.endpoints[0].ws_token, "final-ws-token");
+    let acknowledgements = received
+        .lock()
+        .await
+        .iter()
+        .filter_map(|message| match message {
+            ClientMessage::WsTokenRotationAck { rotation_id, .. } => Some(rotation_id.clone()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(acknowledgements, ["rotation-1", "rotation-1", "rotation-2"]);
+    let logs = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+    for token in [
+        "old-ws-token",
+        "new-ws-token",
+        "final-ws-token",
+        "ignored-ws-token",
+        "expired-ws-token",
+        "bad-time-ws-token",
+    ] {
+        assert!(!logs.contains(token));
+    }
+
+    drop(conn);
+    drop(app);
+    drop(server);
+    std::fs::remove_dir_all(config_dir).ok();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_ws_token_persistence_does_not_ack_or_replace_credentials() {
+    let config_dir = std::env::current_dir()
+        .unwrap()
+        .join("target/test-temp")
+        .join(uuid::Uuid::new_v4().to_string());
+    std::fs::create_dir_all(&config_dir).unwrap();
+    let (server, received) = spawn_rotation_server(vec![rotated(
+        "rotation-1",
+        "new-ws-token",
+        (chrono::Utc::now() + chrono::Duration::hours(2)).to_rfc3339(),
+    )])
+    .await;
+    let mut state = test_state(&config_dir);
+    state.config_dir = config_dir.join("missing");
+    state
+        .config
+        .write()
+        .await
+        .server
+        .endpoints
+        .push(rotation_endpoint(&server));
+    let app = tauri::test::mock_app();
+    tokio::task::block_in_place(|| managed(&app, &state).unwrap());
+    let conn = get_conn(&app.handle()).unwrap();
+    let current_endpoint = endpoint(&conn, "server").await.unwrap();
+    let stream = open_ws(&current_endpoint, &current_endpoint.ws_token)
+        .await
+        .unwrap();
+    drop(current_endpoint);
+    let (_stop_tx, mut stop) = tokio::sync::oneshot::channel();
+    let _ = tokio::time::timeout(
+        Duration::from_millis(500),
+        run_session(&conn, "server", stream, &mut stop),
+    )
+    .await;
+
+    let endpoint = endpoint(&conn, "server").await.unwrap();
+    assert_eq!(endpoint.ws_token, "old-ws-token");
+    assert!(received
+        .lock()
+        .await
+        .iter()
+        .all(|message| !matches!(message, ClientMessage::WsTokenRotationAck { .. })));
+
+    drop(conn);
+    drop(app);
+    drop(server);
+    std::fs::remove_dir_all(config_dir).ok();
 }
 
 struct ExpiryServerState {
@@ -384,11 +615,7 @@ async fn expiry_ws(
                                 retryable: false,
                             }
                         } else {
-                            ServerMessage::Authenticated {
-                                v: 1,
-                                request_id,
-                                api_token: None,
-                            }
+                            ServerMessage::Authenticated { v: 1, request_id }
                         }]
                     }
                     ClientMessage::RegisterDevice { request_id, .. } => vec![
@@ -398,6 +625,9 @@ async fn expiry_ws(
                             registration: RegisterDeviceResponse {
                                 device_id: "renewed-device".into(),
                                 ws_token: "renewed-ws-token".into(),
+                                ws_token_expires_at: (chrono::Utc::now()
+                                    + chrono::Duration::hours(1))
+                                .to_rfc3339(),
                                 user: None,
                             },
                         },
@@ -503,9 +733,9 @@ async fn expiry_test_app(
         .push(crate::config::schema::ServerEndpoint {
             id: "server".into(),
             server_url: server.url.clone(),
-            api_token: "old-api-token".into(),
             device_id: "old-device".into(),
             ws_token: "old-ws-token".into(),
+            ws_token_expires_at: (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339(),
             tls_ca_pem: server.ca_pem.clone(),
             ..Default::default()
         });
@@ -549,6 +779,9 @@ fn remote_event(id: &str) -> NotificationEvent {
         pid: None,
         todo: None,
         expires_at: None,
+        project: None,
+        handling_prompt: None,
+        handling_state: None,
         device_state: None,
         styles: None,
     }
@@ -570,43 +803,13 @@ async fn wait_until_online(app: &tauri::AppHandle<tauri::test::MockRuntime>, ser
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn expired_ws_token_is_renewed_without_user_interaction() {
+async fn expired_ws_token_requires_basic_authentication_and_stops_retrying() {
     let config_dir = std::env::temp_dir().join(format!(
-        "deepnotifier-ws-renewal-test-{}",
+        "deepnotifier-ws-expiry-test-{}",
         uuid::Uuid::new_v4()
     ));
     std::fs::create_dir_all(&config_dir).unwrap();
     let (server, server_state) = spawn_expiry_server(true, false, false).await;
-    let (app, _state) = expiry_test_app(&config_dir, &server).await;
-    let conn = get_conn(&app.handle()).unwrap();
-
-    connect(&conn, "server").await;
-    wait_until_online(&app.handle(), &["server"]).await;
-
-    let endpoint = endpoint(&conn, "server").await.unwrap();
-    assert_eq!(endpoint.device_id, "renewed-device");
-    assert_eq!(endpoint.ws_token, "renewed-ws-token");
-    assert_eq!(server_state.ws_attempts.load(Ordering::SeqCst), 1);
-    assert_eq!(server_state.registration_attempts.load(Ordering::SeqCst), 1);
-    assert!(mobile_server_status(app.handle().clone()).await.unwrap()[0]
-        .auth_challenge
-        .is_none());
-
-    disconnect(&conn, "server").await;
-    drop(conn);
-    drop(app);
-    drop(server);
-    std::fs::remove_dir_all(&config_dir).unwrap();
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn expired_api_token_publishes_auth_challenge_and_stops_retrying() {
-    let config_dir = std::env::temp_dir().join(format!(
-        "deepnotifier-api-expiry-test-{}",
-        uuid::Uuid::new_v4()
-    ));
-    std::fs::create_dir_all(&config_dir).unwrap();
-    let (server, server_state) = spawn_expiry_server(true, true, false).await;
     let (app, state) = expiry_test_app(&config_dir, &server).await;
     let conn = get_conn(&app.handle()).unwrap();
 
@@ -614,14 +817,50 @@ async fn expired_api_token_publishes_auth_challenge_and_stops_retrying() {
     let challenge = wait_for_auth_challenge(&app.handle()).await;
     assert_eq!(challenge.auth_method, ServerAuthMethod::Basic);
     assert_eq!(challenge.reason, Some(AuthRequiredReason::TokenExpired));
-    assert_eq!(server_state.registration_attempts.load(Ordering::SeqCst), 1);
+    assert_eq!(server_state.registration_attempts.load(Ordering::SeqCst), 0);
     let attempts = server_state.ws_attempts.load(Ordering::SeqCst);
     tokio::time::sleep(Duration::from_millis(150)).await;
     assert_eq!(server_state.ws_attempts.load(Ordering::SeqCst), attempts);
-    assert_eq!(
-        state.config.read().await.server.endpoints[0].api_token,
-        "old-api-token"
-    );
+    let endpoint = &state.config.read().await.server.endpoints[0];
+    assert!(endpoint.device_id.is_empty());
+    assert!(endpoint.ws_token.is_empty());
+    assert!(endpoint.ws_token_expires_at.is_empty());
+
+    drop(conn);
+    drop(app);
+    drop(server);
+    std::fs::remove_dir_all(&config_dir).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stored_expiry_never_overrides_platform_authentication() {
+    let config_dir = std::env::temp_dir().join(format!(
+        "deepnotifier-stored-ws-expiry-test-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&config_dir).unwrap();
+    let (server, server_state) = spawn_expiry_server(false, false, false).await;
+    let (app, state) = expiry_test_app(&config_dir, &server).await;
+    let conn = get_conn(&app.handle()).unwrap();
+    let expired = (chrono::Utc::now() - chrono::Duration::days(1)).to_rfc3339();
+
+    for stored_expiry in [String::new(), "not-a-time".into(), expired] {
+        state.config.write().await.server.endpoints[0].ws_token_expires_at = stored_expiry.clone();
+        connect(&conn, "server").await;
+        wait_until_online(&app.handle(), &["server"]).await;
+
+        let endpoint = endpoint(&conn, "server").await.unwrap();
+        assert_eq!(endpoint.device_id, "old-device");
+        assert_eq!(endpoint.ws_token, "old-ws-token");
+        assert_eq!(endpoint.ws_token_expires_at, stored_expiry);
+        assert!(mobile_server_status(app.handle().clone()).await.unwrap()[0]
+            .auth_challenge
+            .is_none());
+        mobile_server_disconnect(app.handle().clone(), "server".into())
+            .await
+            .unwrap();
+    }
+    assert_eq!(server_state.registration_attempts.load(Ordering::SeqCst), 0);
 
     drop(conn);
     drop(app);
@@ -669,9 +908,9 @@ async fn queued_feedback_is_sent_after_capability_negotiation() {
         .push(crate::config::schema::ServerEndpoint {
             id: "server".into(),
             server_url: server.url.clone(),
-            api_token: "api-token".into(),
             device_id: "device".into(),
             ws_token: "ws-token".into(),
+            ws_token_expires_at: (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339(),
             tls_ca_pem: server.ca_pem.clone(),
             ..Default::default()
         });
@@ -783,7 +1022,7 @@ async fn cli_server_add_and_overwrite_take_effect_immediately() {
         uuid::Uuid::new_v4()
     ));
     std::fs::create_dir_all(&config_dir).unwrap();
-    let server = spawn_server(ServerAuthMethod::Token).await;
+    let server = spawn_server(ServerAuthMethod::Basic).await;
     let ca_path = config_dir.join("cli-ca.pem");
     std::fs::write(&ca_path, &server.ca_pem).unwrap();
     let state = test_state(&config_dir);
@@ -814,16 +1053,14 @@ async fn cli_server_add_and_overwrite_take_effect_immediately() {
             .auth_challenge
             .as_ref()
             .map(|challenge| challenge.auth_method),
-        Some(ServerAuthMethod::Token)
+        Some(ServerAuthMethod::Basic)
     );
 
     mobile_server_register(
         handle.clone(),
         server_id.clone(),
-        ServerAuthMethod::Token,
-        "token-secret".into(),
-        String::new(),
-        String::new(),
+        "alice".into(),
+        "password".into(),
     )
     .await
     .unwrap();
@@ -845,7 +1082,6 @@ async fn cli_server_add_and_overwrite_take_effect_immediately() {
     assert_eq!(overwritten.tls_ca_name, "inline-ca.pem");
     assert!(overwritten.device_id.is_empty());
     assert!(overwritten.ws_token.is_empty());
-    assert!(overwritten.api_token.is_empty());
     drop(overwritten);
     let statuses = mobile_server_status(handle.clone()).await.unwrap();
     assert!(statuses[0].auth_challenge.is_some());
@@ -920,7 +1156,7 @@ async fn generated_certificate_bundle_can_be_deployed_and_trusted() {
         .tls_ca_name
         .is_empty());
     let server = spawn_tls_router_at(
-        test_router(ServerAuthMethod::Token),
+        test_router(ServerAuthMethod::Basic),
         address,
         &std::fs::read_to_string(&server_certificate).unwrap(),
         &std::fs::read_to_string(&server_key).unwrap(),
@@ -938,15 +1174,13 @@ async fn generated_certificate_bundle_can_be_deployed_and_trusted() {
         mobile_server_connect(handle.clone(), "generated".into(), Some(true))
             .await
             .unwrap(),
-        Some(ServerAuthMethod::Token)
+        Some(ServerAuthMethod::Basic)
     );
     mobile_server_register(
         handle.clone(),
         "generated".into(),
-        ServerAuthMethod::Token,
-        "token-secret".into(),
-        String::new(),
-        String::new(),
+        "alice".into(),
+        "password".into(),
     )
     .await
     .unwrap();
@@ -1044,8 +1278,6 @@ async fn imported_private_ca_enables_https_and_websocket_connections() {
     mobile_server_register(
         handle.clone(),
         server_id.clone(),
-        ServerAuthMethod::Basic,
-        String::new(),
         "alice".into(),
         "password".into(),
     )
@@ -1077,7 +1309,7 @@ async fn pasted_private_ca_is_used_when_adding_server() {
         uuid::Uuid::new_v4()
     ));
     std::fs::create_dir_all(&config_dir).unwrap();
-    let server = spawn_server(ServerAuthMethod::Token).await;
+    let server = spawn_server(ServerAuthMethod::Basic).await;
     let state = test_state(&config_dir);
     let app = tauri::test::mock_app();
     tokio::task::block_in_place(|| managed(&app, &state).unwrap());
@@ -1093,7 +1325,7 @@ async fn pasted_private_ca_is_used_when_adding_server() {
     .await
     .unwrap();
 
-    assert_eq!(challenge.auth_method, ServerAuthMethod::Token);
+    assert_eq!(challenge.auth_method, ServerAuthMethod::Basic);
     let endpoint = state.config.read().await.server.endpoints[0].clone();
     assert_eq!(endpoint.id, challenge.server_id);
     assert_eq!(endpoint.tls_ca_pem, server.ca_pem);
@@ -1116,17 +1348,15 @@ async fn edited_server_url_supports_certificate_replacement_and_reauthentication
     let app = tauri::test::mock_app();
     tokio::task::block_in_place(|| managed(&app, &state).unwrap());
     let handle = app.handle().clone();
-    let old_server = spawn_server(ServerAuthMethod::Token).await;
+    let old_server = spawn_server(ServerAuthMethod::Basic).await;
     let new_server = spawn_server(ServerAuthMethod::Basic).await;
 
     let old = add_tls_server(handle.clone(), &state, &config_dir, &old_server).await;
     mobile_server_register(
         handle.clone(),
         old.server_id.clone(),
-        ServerAuthMethod::Token,
-        "old-token".into(),
-        String::new(),
-        String::new(),
+        "alice".into(),
+        "password".into(),
     )
     .await
     .unwrap();
@@ -1145,7 +1375,6 @@ async fn edited_server_url_supports_certificate_replacement_and_reauthentication
     let edited = state.config.read().await.server.endpoints[0].clone();
     assert_eq!(edited.id, old.server_id);
     assert_eq!(edited.server_url, new_server.url);
-    assert!(edited.api_token.is_empty());
     assert!(edited.device_id.is_empty());
     assert!(edited.ws_token.is_empty());
     assert!(edited.username.is_empty());
@@ -1174,8 +1403,6 @@ async fn edited_server_url_supports_certificate_replacement_and_reauthentication
     mobile_server_register(
         handle.clone(),
         old.server_id.clone(),
-        ServerAuthMethod::Basic,
-        String::new(),
         "alice".into(),
         "password".into(),
     )
@@ -1198,7 +1425,7 @@ async fn edited_server_url_supports_certificate_replacement_and_reauthentication
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn token_and_basic_servers_connect_independently() {
+async fn basic_servers_connect_independently() {
     let config_dir = std::env::temp_dir().join(format!(
         "deepnotifier-multi-server-test-{}",
         uuid::Uuid::new_v4()
@@ -1208,18 +1435,16 @@ async fn token_and_basic_servers_connect_independently() {
     let app = tauri::test::mock_app();
     tokio::task::block_in_place(|| managed(&app, &state).unwrap());
     let handle = app.handle().clone();
-    let token_server = spawn_server(ServerAuthMethod::Token).await;
+    let token_server = spawn_server(ServerAuthMethod::Basic).await;
     let basic_server = spawn_server(ServerAuthMethod::Basic).await;
 
     let token = add_tls_server(handle.clone(), &state, &config_dir, &token_server).await;
-    assert_eq!(token.auth_method, ServerAuthMethod::Token);
+    assert_eq!(token.auth_method, ServerAuthMethod::Basic);
     mobile_server_register(
         handle.clone(),
         token.server_id.clone(),
-        ServerAuthMethod::Token,
-        "token-secret".into(),
-        String::new(),
-        String::new(),
+        "alice".into(),
+        "password".into(),
     )
     .await
     .unwrap();
@@ -1235,8 +1460,6 @@ async fn token_and_basic_servers_connect_independently() {
     mobile_server_register(
         handle.clone(),
         basic.server_id.clone(),
-        ServerAuthMethod::Basic,
-        String::new(),
         "alice".into(),
         "password".into(),
     )
@@ -1257,14 +1480,12 @@ async fn token_and_basic_servers_connect_independently() {
         .iter()
         .find(|endpoint| endpoint.id == token.server_id)
         .unwrap();
-    assert_eq!(token_config.api_token, "token-secret");
-    assert_eq!(token_config.device_id, "token-device");
+    assert_eq!(token_config.device_id, "basic-device");
     let basic_config = config
         .endpoints
         .iter()
         .find(|endpoint| endpoint.id == basic.server_id)
         .unwrap();
-    assert_eq!(basic_config.api_token, "basic-api-token");
     assert_eq!(basic_config.device_id, "basic-device");
     assert_eq!(basic_config.username, "basic-user");
     drop(config);
@@ -1367,9 +1588,10 @@ async fn platform_revocations_clear_the_correct_credentials_without_reconnecting
                 .push(crate::config::schema::ServerEndpoint {
                     id: id.into(),
                     server_url: server.url.clone(),
-                    api_token: "api-token".into(),
                     device_id: "old-device".into(),
                     ws_token: "old-ws-token".into(),
+                    ws_token_expires_at: (chrono::Utc::now() + chrono::Duration::hours(1))
+                        .to_rfc3339(),
                     tls_ca_pem: server.ca_pem.clone(),
                     ..Default::default()
                 });
@@ -1400,7 +1622,6 @@ async fn platform_revocations_clear_the_correct_credentials_without_reconnecting
         .iter()
         .find(|endpoint| endpoint.id == "device")
         .unwrap();
-    assert_eq!(device.api_token, "api-token");
     assert!(device.device_id.is_empty());
     assert!(device.ws_token.is_empty());
     let credentials = cfg
@@ -1409,7 +1630,6 @@ async fn platform_revocations_clear_the_correct_credentials_without_reconnecting
         .iter()
         .find(|endpoint| endpoint.id == "credentials")
         .unwrap();
-    assert!(credentials.api_token.is_empty());
     assert!(credentials.device_id.is_empty());
     assert!(credentials.ws_token.is_empty());
     drop(cfg);
@@ -1595,42 +1815,46 @@ async fn http_proxy_connect_sends_basic_auth_for_ipv6_host() {
 }
 
 #[tokio::test]
-async fn api_token_rotation_updates_only_target_server_and_persists() {
+async fn ws_token_rotation_updates_only_target_server_and_persists() {
     let config_dir = std::env::current_dir()
         .unwrap()
         .join("target/test-temp")
         .join(uuid::Uuid::new_v4().to_string());
     std::fs::create_dir_all(&config_dir).unwrap();
     let state = test_state(&config_dir);
+    let initial_expiry = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
+    let rotated_expiry = (chrono::Utc::now() + chrono::Duration::hours(2)).to_rfc3339();
     state.config.write().await.server.endpoints = vec![
         crate::config::schema::ServerEndpoint {
             id: "one".into(),
-            api_token: "old-one".into(),
             ws_token: "ws-one".into(),
+            ws_token_expires_at: initial_expiry.clone(),
             ..Default::default()
         },
         crate::config::schema::ServerEndpoint {
             id: "two".into(),
-            api_token: "old-two".into(),
             ws_token: "ws-two".into(),
+            ws_token_expires_at: initial_expiry,
             ..Default::default()
         },
     ];
 
-    apply_api_token_rotation(&state, "one", "new-one".into())
+    apply_ws_token_rotation(&state, "one", "new-one".into(), rotated_expiry.clone())
         .await
         .unwrap();
 
     let config = state.config.read().await;
-    assert_eq!(config.server.endpoints[0].api_token, "new-one");
-    assert_eq!(config.server.endpoints[0].ws_token, "ws-one");
-    assert_eq!(config.server.endpoints[1].api_token, "old-two");
+    assert_eq!(config.server.endpoints[0].ws_token, "new-one");
+    assert_eq!(
+        config.server.endpoints[0].ws_token_expires_at,
+        rotated_expiry
+    );
     assert_eq!(config.server.endpoints[1].ws_token, "ws-two");
     drop(config);
 
     let persisted: AppConfig =
         toml::from_str(&std::fs::read_to_string(config_dir.join("config.toml")).unwrap()).unwrap();
-    assert_eq!(persisted.server.endpoints[0].api_token, "new-one");
-    assert_eq!(persisted.server.endpoints[1].api_token, "old-two");
+    assert_eq!(persisted.server.endpoints[0].ws_token, "new-one");
+    assert_eq!(persisted.server.endpoints[1].ws_token, "ws-two");
     std::fs::remove_dir_all(config_dir).ok();
 }

@@ -3,6 +3,7 @@ name = "deep-notifier"
 version = "0.2.3"
 description = "Notification daemon for vibe coding"
 authors = ["najiejune"]
+license-file = "../LICENSE"
 edition = "2021"
 default-run = "deep-notifier"
 

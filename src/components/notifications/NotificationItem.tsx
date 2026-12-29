@@ -14,12 +14,17 @@ import {
   ExternalLink,
   Tag,
   X,
+  SquareTerminal,
+  ArrowLeft,
 } from "lucide-react";
+import { NotificationHandlingPanel } from "@/components/notifications/NotificationHandlingPanel";
 import { cn } from "@/lib/cn";
 import { Button } from "@/components/ui/Button";
+import { useConfig } from "@/hooks/useConfig";
 import { useI18n } from "@/i18n";
 import { usePlatform } from "@/hooks/usePlatform";
 import { notificationFieldStyle, notificationTags } from "@/lib/notificationStyle";
+import { matchedHandlingRule } from "@/lib/notificationHandling";
 import type { NotificationEvent, NotificationSource } from "@/types";
 
 function getSourceLabel(source: NotificationSource) {
@@ -71,6 +76,7 @@ const severityStyles = {
 function SeverityBadge({ severity }: { severity: NotificationEvent["severity"] }) {
   const t = useI18n();
   const icons = { Info: Info, Warning: AlertTriangle, Critical: AlertCircle };
+  const labels = { Info: t.notification.info, Warning: t.notification.warning, Critical: t.notification.critical };
   const Icon = icons[severity];
   return (
     <span
@@ -80,7 +86,7 @@ function SeverityBadge({ severity }: { severity: NotificationEvent["severity"] }
       )}
     >
       <Icon size={10} />
-      {t.notification[severity.toLowerCase() as keyof typeof t.notification] || severity}
+      {labels[severity] || severity}
     </span>
   );
 }
@@ -129,6 +135,13 @@ export const NotificationItem = memo(function NotificationItem({
 }) {
   const s = severityStyles[event.severity];
   const tags = notificationTags(event);
+  const t = useI18n();
+  const { config } = useConfig();
+  const { isMobile } = usePlatform();
+  const matchedRule = matchedHandlingRule(config.notification_handling.rules, event);
+  const handlingLabel = matchedRule?.cli_id
+    ? t.notification.handling.useCli.replace("{cli}", matchedRule.cli_id)
+    : t.notification.handling.chooseCli;
 
   return (
     <div
@@ -171,6 +184,20 @@ export const NotificationItem = memo(function NotificationItem({
             <span className="text-[10px] text-text-muted/70">
               {formatTimestamp(event.timestamp)}
             </span>
+            {onOpen && config.notification_handling.enabled && matchedRule && !isMobile && (
+              <button
+                type="button"
+                title={handlingLabel}
+                aria-label={handlingLabel}
+                className="ml-auto inline-flex h-6 w-6 items-center justify-center rounded-sm text-text-muted hover:bg-white hover:text-accent"
+                onClick={(clickEvent) => {
+                  clickEvent.stopPropagation();
+                  onOpen(event);
+                }}
+              >
+                <SquareTerminal size={13} />
+              </button>
+            )}
             {event.url && (
               <a
                 href={event.url}
@@ -195,15 +222,20 @@ export function NotificationDetailDialog({
   isMobile = false,
   windowDraggable = false,
   dialogDraggable = false,
+  onOpened,
 }: {
   event: NotificationEvent;
   onClose: () => void;
   isMobile?: boolean;
   windowDraggable?: boolean;
   dialogDraggable?: boolean;
+  onOpened?: (event: NotificationEvent) => void;
 }) {
   const t = useI18n();
+  const { config } = useConfig();
   const tags = notificationTags(event);
+  const handlingRule = matchedHandlingRule(config.notification_handling.rules, event);
+  const [handlingOpen, setHandlingOpen] = useState(false);
   const title = event.title.trim() || tags[0] || event.type?.trim() || t.notification.untitled;
   const description = event.description?.trim();
   const body = event.body.trim();
@@ -270,11 +302,18 @@ export function NotificationDetailDialog({
 
   useEffect(() => {
     const handleKeyDown = (keyboardEvent: KeyboardEvent) => {
-      if (keyboardEvent.key === "Escape") onClose();
+      if (keyboardEvent.key !== "Escape") return;
+      if (handlingOpen) {
+        setHandlingOpen(false);
+      } else {
+        onClose();
+      }
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [onClose]);
+  }, [onClose, handlingOpen]);
+
+  const handlingVisible = handlingOpen && config.notification_handling.enabled && Boolean(handlingRule);
 
   return (
     <section
@@ -295,6 +334,46 @@ export function NotificationDetailDialog({
       }}
     >
       <div className="min-h-0 flex-1 overflow-y-auto px-5 py-5 sm:px-6">
+        {handlingVisible ? (
+          <>
+            <header className="mb-4 flex items-center gap-2">
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                className="shrink-0 px-2"
+                onClick={() => setHandlingOpen(false)}
+              >
+                <ArrowLeft size={14} /> {t.notification.handling.backToDetails}
+              </Button>
+              <div
+                data-tauri-drag-region={windowDraggable ? "deep" : undefined}
+                className={cn(
+                  "min-w-0 flex-1",
+                  (windowDraggable || dialogDraggable) && "cursor-move",
+                )}
+                style={{ touchAction: dialogDraggable ? "none" : undefined }}
+                onPointerDown={startDialogDrag}
+                onPointerMove={moveDialog}
+                onPointerUp={stopDialogDrag}
+                onPointerCancel={stopDialogDrag}
+              >
+                <h2 className="text-sm font-semibold">{t.notification.handling.title}</h2>
+                <p className="mt-0.5 truncate text-xs text-text-muted">{title}</p>
+              </div>
+              <button
+                type="button"
+                onClick={onClose}
+                aria-label={t.mobile.close}
+                className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-text-muted outline-none transition-colors hover:bg-bg-layer hover:text-text focus-visible:ring-2 focus-visible:ring-accent"
+              >
+                <X size={19} />
+              </button>
+            </header>
+            <NotificationHandlingPanel event={event} onOpened={onOpened} />
+          </>
+        ) : (
+          <>
         {isMobile && <div className="mx-auto mb-4 h-1 w-10 rounded-full bg-border-default" />}
         <header>
           <div className="flex items-center gap-3">
@@ -395,8 +474,21 @@ export function NotificationDetailDialog({
             {body || t.mobile.noBody}
           </div>
         )}
+        {!isMobile && config.notification_handling.enabled && handlingRule && (
+          <Button
+            type="button"
+            variant="primary"
+            className="mt-5 h-9 w-full"
+            onClick={() => setHandlingOpen(true)}
+          >
+            <SquareTerminal size={15} /> {t.notification.handling.openCliHandling}
+          </Button>
+        )}
+          </>
+        )}
       </div>
 
+      {!handlingVisible && (
       <footer className="flex shrink-0 flex-wrap justify-end gap-2 border-t border-border-subtle bg-white px-5 py-4 sm:px-6">
         <Button type="button" variant="secondary" onClick={onClose} className="h-10 min-w-20 px-4">
           {t.mobile.close}
@@ -413,6 +505,7 @@ export function NotificationDetailDialog({
           </a>
         )}
       </footer>
+      )}
     </section>
   );
 }
@@ -420,9 +513,11 @@ export function NotificationDetailDialog({
 export function NotificationDetailSheet({
   event,
   onClose,
+  onOpened,
 }: {
   event: NotificationEvent;
   onClose: () => void;
+  onOpened?: (event: NotificationEvent) => void;
 }) {
   const t = useI18n();
   const { isMobile } = usePlatform();
@@ -443,6 +538,7 @@ export function NotificationDetailSheet({
         onClose={onClose}
         isMobile={isMobile}
         dialogDraggable={!isMobile}
+        onOpened={onOpened}
       />
     </div>
   );

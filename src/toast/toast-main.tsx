@@ -2,8 +2,10 @@ import React, { useEffect, useRef, useState } from "react";
 import ReactDOM from "react-dom/client";
 import { listen } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
+import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { NotificationDetailDialog } from "@/components/notifications/NotificationItem";
 import { I18nProvider } from "@/i18n/I18nProvider";
+import { ConfigProvider } from "@/hooks/useConfig";
 import { api } from "@/lib/tauri";
 import { notificationTags } from "@/lib/notificationStyle";
 import type { NotificationEvent } from "@/types";
@@ -245,6 +247,7 @@ function ToastCard({ toast, opacity }: { toast: ToastItemView; opacity: number }
 }
 
 function Toasts() {
+  const isDetailWindow = getCurrentWebviewWindow().label === "notification-detail";
   const [snapshot, setSnapshot] = useState<ToastSnapshot | null>(null);
   const [detail, setDetail] = useState<NotificationEvent | null>(null);
   const [language, setLanguage] = useState("en");
@@ -279,7 +282,7 @@ function Toasts() {
   }, [detail]);
 
   useEffect(() => {
-    if (!detail || !detailStyleReady) return;
+    if (!isDetailWindow || !detail || !detailStyleReady) return;
     const timer = window.setTimeout(() => {
       const element = document.querySelector<HTMLElement>("#toast-root section[role='dialog']");
       if (!element) return;
@@ -331,14 +334,17 @@ function Toasts() {
     };
   }, []);
 
-  if (detail) {
+  if (isDetailWindow) {
+    if (!detail) return null;
     return (
       <I18nProvider language={language}>
         <link rel="stylesheet" href={detailStyleUrl} onLoad={() => setDetailStyleReady(true)} />
         {detailStyleReady && (
-          <div style={{ width: "100vw", height: "100vh", background: "transparent", display: "flex", alignItems: "center", justifyContent: "center", visibility: detailReady ? "visible" : "hidden" }}>
-            <NotificationDetailDialog event={detail} onClose={closeDetail} windowDraggable />
-          </div>
+          <ConfigProvider>
+            <div style={{ width: "100vw", height: "100vh", background: "transparent", display: "flex", alignItems: "center", justifyContent: "center", visibility: detailReady ? "visible" : "hidden" }}>
+              <NotificationDetailDialog event={detail} onClose={closeDetail} onOpened={setDetail} windowDraggable />
+            </div>
+          </ConfigProvider>
         )}
       </I18nProvider>
     );

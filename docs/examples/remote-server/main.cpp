@@ -2,7 +2,6 @@
 #include "crow.h"
 #include <boost/uuid/uuid_generators.hpp>
 #include <boost/uuid/uuid_io.hpp>
-#include <cstdlib>
 #include <ctime>
 #include <mutex>
 #include <unordered_map>
@@ -11,16 +10,19 @@ using namespace crow;
 std::mutex stateMutex;
 std::unordered_map<websocket::connection*, std::string> clients;
 std::unordered_map<std::string, std::string> devices;
+std::unordered_map<std::string, std::time_t> deviceExpiries;
 
-std::string now() {
-    std::time_t t = std::time(nullptr);
+std::string timestamp(std::time_t t) {
     char text[32]; std::strftime(text, sizeof(text), "%Y-%m-%dT%H:%M:%SZ", std::gmtime(&t));
     return text;
 }
 
-std::string authMethod() {
-    const char* method = std::getenv("DEMO_AUTH_METHOD");
-    return method && std::string(method) == "basic" ? "basic" : "token";
+std::string now() {
+    return timestamp(std::time(nullptr));
+}
+
+std::string wsTokenExpiry() {
+    return timestamp(std::time(nullptr) + 3600);
 }
 
 json::wvalue message(const std::string& type, const std::string& requestId = "") {
@@ -49,12 +51,12 @@ int main() {
             const char* token = conn.get_request().url_params.get("token");
             if (!token || !*token) {
                 auto required = message("auth_required");
-                required["method"] = authMethod();
+                required["method"] = "basic";
                 conn.send_text(required.dump()); return;
             }
             std::lock_guard<std::mutex> lock(stateMutex);
             auto device = devices.find(token);
-            if (device == devices.end()) {
+            if (device == devices.end() || deviceExpiries[token] <= std::time(nullptr)) {
                 error(conn, "", "unauthorized", "invalid ws_token"); conn.close(); return;
             }
             clients[&conn] = device->second;
@@ -67,16 +69,13 @@ int main() {
             std::string requestId = input.has("request_id") ? input["request_id"].s() : "";
             if (type == "authenticate") {
                 std::string method = input["method"].s();
-                bool valid = (method == "token" && input.has("api_token") && input["api_token"].s().size() > 0) ||
-                    (method == "basic" && input["username"].s().size() > 0 && input["password"].s().size() > 0);
-                if (!valid || method != authMethod()) {
+                bool valid = method == "basic" && input["username"].s().size() > 0 && input["password"].s().size() > 0;
+                if (!valid) {
                     error(conn, requestId, "unauthorized", "invalid credentials"); return;
                 }
                 std::lock_guard<std::mutex> lock(stateMutex);
                 clients[&conn] = "authenticated";
-                auto result = message("authenticated", requestId);
-                if (method == "basic") result["api_token"] = "demo-api-token";
-                conn.send_text(result.dump()); return;
+                conn.send_text(message("authenticated", requestId).dump()); return;
             }
             if (type == "register_device") {
                 std::lock_guard<std::mutex> lock(stateMutex);
@@ -86,8 +85,10 @@ int main() {
                 std::string deviceId = "dev_" + boost::uuids::to_string(boost::uuids::random_generator()());
                 std::string wsToken = "wst_" + boost::uuids::to_string(boost::uuids::random_generator()());
                 devices[wsToken] = deviceId; clients[&conn] = deviceId;
+                deviceExpiries[wsToken] = std::time(nullptr) + 3600;
                 auto result = message("device_registered", requestId);
                 result["device_id"] = deviceId; result["ws_token"] = wsToken;
+                result["ws_token_expires_at"] = wsTokenExpiry();
                 result["user"]["username"] = "demo-user"; result["user"]["display_name"] = "Demo User";
                 conn.send_text(result.dump()); conn.send_text(hello().dump()); return;
             }

@@ -10,7 +10,7 @@ Notification daemon for developers. Built with Rust + Tauri 2.
 |--------|-------------|
 | **Webhook** | Receive GitHub / GitLab / Bitbucket / custom webhook events |
 | **Poll** | Periodically poll HTTP endpoints and parse JSON notifications |
-| **Remote WSS** | Connect to self-hosted alert servers with multiple endpoints, authentication, catch-up, and API token rotation |
+| **Remote WSS** | Connect to self-hosted alert servers with multiple endpoints, authentication, catch-up, and ws_token rotation |
 | **Agent Hook** | Inject hooks into AI coding Agents (Claude Code, Codex, Kimi Code, etc.) — get turn-finished, notification and approval-timeout alerts |
 | **Notifications** | Sound, in-app toast popup (Bitbucket style), scrolling marquee |
 | **Do Not Disturb** | Scheduled DND plans, weekly repeat, mutes notifications |
@@ -66,12 +66,12 @@ Periodically GET/POST an endpoint and parse JSON notifications from the response
 deepNotifier connects to an alert server that you deploy and receives live notifications over WSS, with catch-up after reconnecting. It supports:
 
 - Independent configuration, connection state, and credentials for multiple servers
-- API-token or username/password authentication, device registration, and unregistration
+- Username/password authentication, device registration, and unregistration
 - Notification deduplication, offline catch-up, expiration, and open/close feedback
-- `api_token_rotation`: the server periodically issues a replacement API token and the client acknowledges it after persistence, without changing the connection or `ws_token`
+- `ws_token` expiration and rotation: the client persists each replacement before acknowledging it; the old token expires after its grace period
 - Private CA imports; HTTPS/WSS is required for all business connections
 
-Under **Settings → Notification Subscription → Remote WebSocket Subscription**, add a `wss://` server root URL (without appending `/api/v1/ws`) and complete the server's token or username/password flow. See the [Client-Server Protocol v1](docs/protocol-v1.en.md) for message formats and the [user guide](docs/user-guide.md#remote-websocket-subscription) for local integration steps.
+Under **Settings → Notification Subscription → Remote WebSocket Subscription**, add a `wss://` server root URL (without appending `/api/v1/ws`) and complete the username/password flow. See the [Client-Server Protocol v1](docs/protocol-v1.en.md) for message formats and the [user guide](docs/user-guide.md#remote-websocket-subscription) for local integration steps.
 
 ### Agent Hook
 

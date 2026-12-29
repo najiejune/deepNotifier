@@ -2,6 +2,8 @@
 
 This is the integration contract between deepNotifier desktop/mobile clients and an alert server. All client business operations use **WSS (TLS-encrypted WebSocket)**; clients no longer switch to HTTPS for authentication, registration, or catch-up. Shared types are defined in `crates/dn-core/src/protocol.rs` and `models.rs`.
 
+**Compatibility**: this v1 revision changes the authentication protocol. New registrations use only username/password authentication and expiring `ws_token` credentials. Earlier v1 `token` authentication, `api_token`, and `api_token_rotation` are outside this revision. A legacy server advertising `method: "token"` requires a separate legacy-protocol implementation; the new flow must not fall back to `api_token`. Existing-device reconnection with a legacy `ws_token` remains supported as described in Section 4.1.
+
 ## 1. Conventions and channel
 
 - Every WSS JSON message contains the numeric field `"v": 1`; provider data-message values use the encoding required by the channel, as shown in Section 9.
@@ -17,9 +19,9 @@ This is the integration contract between deepNotifier desktop/mobile clients and
 
 | Field | Owner | Purpose |
 |-------|-------|---------|
-| `api_token` | User | Authenticates the user and device registration; may be obtained with username/password |
 | `device_id` | Device | Server-generated globally unique identifier; not a secret |
-| `ws_token` | Device | Authenticates subsequent reconnections |
+| `ws_token` | Device | The sole device-session credential; expires, rotates, and can be revoked |
+| `ws_token_expires_at` | Device | RFC 3339 expiration time of the current `ws_token` |
 | `push_token` | Device and push provider | FCM or domestic-vendor push address; not a WebSocket credential |
 | `push_provider` | Device | `firebase`, `huawei`, `honor`, `xiaomi`, `oppo`, `vivo`, or `meizu` |
 | `event.id` | Notification | Globally unique deduplication key for WSS, catch-up, and system push |
@@ -33,27 +35,12 @@ Servers generate tokens with cryptographically secure randomness and preferably 
 The client opens WSS without a token. The server speaks first:
 
 ```json
-{ "v": 1, "type": "auth_required", "method": "token" }
 { "v": 1, "type": "auth_required", "method": "basic" }
 ```
 
-No business notifications are sent yet. The optional `reason` (`token_expired`, `token_revoked`, or `unauthorized`) is used only for reauthentication; initial discovery omits it.
+No business notifications are sent yet. The optional `reason` (`token_expired`, `token_revoked`, or `unauthorized`) is used only for device-credential reauthentication; initial discovery omits it. The new flow rejects `method: "token"`.
 
-### 3.2 Authenticate on the same WSS connection
-
-Token authentication:
-
-```json
-{
-  "v": 1,
-  "type": "authenticate",
-  "request_id": "req-auth-1",
-  "method": "token",
-  "api_token": "dnp_..."
-}
-```
-
-Username/password authentication:
+### 3.2 Authenticate with username/password on the same WSS connection
 
 ```json
 {
@@ -72,14 +59,13 @@ Success:
 {
   "v": 1,
   "type": "authenticated",
-  "request_id": "req-auth-1",
-  "api_token": "dnp_..."
+  "request_id": "req-auth-1"
 }
 ```
 
-Token authentication may omit `api_token` in the response. Basic authentication must return it. The client never stores the password.
+Username/password credentials are used only for initial registration and reauthentication after `ws_token` failure. The password is used only for this exchange and is never stored. The response contains no user-level token.
 
-### 3.3 Register on the same WSS connection
+### 3.3 Register or restore on the same authenticated WSS connection
 
 ```json
 {
@@ -93,7 +79,9 @@ Token authentication may omit `api_token` in the response. Basic authentication 
 }
 ```
 
-Desktop clients may omit `push_provider` and `push_token`. Mobile clients may register without a push token and update it when it becomes available.
+Only a WSS connection that just passed username/password authentication may send `register_device`. A connection authenticated with `?token=<ws_token>`, an old token, or a bare `device_id` cannot register a device. Desktop clients may omit `push_provider` and `push_token`; mobile clients may update a push token when it becomes available.
+
+During reauthentication, the request may include the previous `device_id` as a restoration hint. The server may reissue a `ws_token` for that device only after validating the username/password in this exchange. If it creates a new device record instead, it must replace or mark the previous record so repeated authentication does not grow the device list indefinitely.
 
 Success:
 
@@ -104,31 +92,34 @@ Success:
   "request_id": "req-register-1",
   "device_id": "dev_550e8400-e29b-41d4-a716-446655440000",
   "ws_token": "wst_...",
+  "ws_token_expires_at": "2026-12-28T18:00:00+08:00",
   "user": { "username": "alice", "display_name": "Alice" }
 }
 ```
 
-`user` is optional. Registration authenticates and binds the **current connection**, then enters the normal `hello` flow without reconnecting. `ws_token` is saved for future reconnections.
+`user` is optional. The client validates non-empty device ID and token plus a valid future RFC 3339 expiration, then persists all three device fields. Registration authenticates and binds the **current connection**, then enters the normal `hello` flow without reconnecting.
 
-### 3.4 Periodic API token rotation
+### 3.4 Periodic ws_token rotation
 
-To avoid forcing reauthentication whenever a long-lived `api_token` expires, peers supporting the `api_token_rotation` capability can rotate the user-level token over an already bound connection. This capability affects only `api_token`; `device_id`, `ws_token`, and the current connection remain unchanged.
+`ws_token` is the sole device-session credential. The server rotates it before expiration; clients never guess a rotation interval, and no capability negotiation is required.
 
-1. Both peers advertise `api_token_rotation` in `hello.capabilities`; rotation is enabled only when both support it.
-2. Before the old token expires, the server proactively sends `api_token_rotated`. The server owns the rotation schedule, so the client does not need to guess when to request a replacement.
-3. The new token is valid immediately. The old token remains valid for `old_token_grace_seconds` to cover concurrent requests and brief disconnects.
-4. The client validates the message and **persists the new token before sending the ACK**. Tokens must not be logged.
-5. The server records the ACK as confirmation of the rotation. The old token becomes invalid when the grace period ends.
+1. The server sends `ws_token_rotated` over the authenticated WSS. The new token is valid immediately.
+2. The client validates non-empty `ws_token` and `rotation_id`, plus a valid future RFC 3339 `expires_at`.
+3. The client **successfully persists the new token and expiration before sending ACK**. Invalid, expired, or unpersisted rotations must not replace local credentials and must not be acknowledged.
+4. `rotation_id` uniquely identifies the rotation. Duplicates are idempotent and may be acknowledged again. ACKs contain no token.
+5. The old token remains valid only for `old_token_grace_seconds`, never beyond its original expiration. It must fail after that grace period.
+6. ACK confirms persistence. If ACK is lost or the client reconnects with an unfinished rotation, the server resends the same rotation instead of issuing unlimited replacements.
+7. Logs and error messages must never contain plaintext tokens.
 
 Server push:
 
 ```json
 {
   "v": 1,
-  "type": "api_token_rotated",
+  "type": "ws_token_rotated",
   "rotation_id": "rot_550e8400-e29b-41d4-a716-446655440000",
-  "api_token": "dnp_new...",
-  "expires_at": "2026-12-18T18:00:00+08:00",
+  "ws_token": "wst_new...",
+  "expires_at": "2026-12-28T18:00:00+08:00",
   "old_token_grace_seconds": 30
 }
 ```
@@ -136,12 +127,10 @@ Server push:
 Client acknowledgement:
 
 ```json
-{ "v": 1, "type": "api_token_rotation_ack", "rotation_id": "rot_550e8400-e29b-41d4-a716-446655440000" }
+{ "v": 1, "type": "ws_token_rotation_ack", "rotation_id": "rot_550e8400-e29b-41d4-a716-446655440000" }
 ```
 
-`rotation_id` uniquely identifies the rotation, and the ACK does not contain the new token. Duplicate rotation messages are idempotent and may be acknowledged again. `expires_at` is the new token's RFC 3339 expiration time. Empty tokens or rotation IDs, invalid timestamps, and already expired tokens must not replace local credentials or receive an ACK. Subsequent authentication or registration uses the latest saved `api_token`.
-
-Legacy peers without this capability retain the existing expiration and reauthentication flow without disconnecting. This additive extension remains protocol v1.
+The earlier v1 `api_token_rotated` and `api_token_rotation_ack` messages are removed and must not run alongside `ws_token` rotation.
 
 ## 4. Reconnection, heartbeat, and catch-up
 
@@ -151,6 +140,10 @@ Legacy peers without this capability retain the existing expiration and reauthen
 wss://<server>/api/v1/ws?token=<ws_token>
 ```
 
+The stored `ws_token_expires_at` is server-issued metadata; the client must not use it to declare a credential invalid. A legacy configuration without this field, an invalid timestamp, or a timestamp in the local past still attempts reconnection. Only a platform handshake 401/403, `unauthorized`, an `auth_required` message with a failure reason, or an explicit revocation may clear the credential and stop reconnection. Ordinary network failures are not authentication failures.
+
+A legacy `ws_token` whose server record has no expiration may use this compatibility reconnection path, but never device registration. After accepting it, a new server immediately sends `ws_token_rotated` to migrate it to an expiring token while preserving the normal old-token grace period. An older server without rotation support may retain its legacy reconnection flow. This exception applies only to existing devices; new registrations and newly issued tokens follow Section 3.
+
 The server validates the token and sends `hello` first:
 
 ```json
@@ -159,7 +152,7 @@ The server validates the token and sends `hello` first:
   "type": "hello",
   "server_time": "2026-12-10T12:00:00+08:00",
   "missed_events": 2,
-  "capabilities": ["notification_feedback", "backfill_state", "expiration", "api_token_rotation"]
+  "capabilities": ["notification_feedback", "backfill_state", "expiration"]
 }
 ```
 
@@ -171,7 +164,7 @@ The client answers:
   "type": "hello",
   "platform": "windows",
   "app_version": "X.Y.Z",
-  "capabilities": ["notification_feedback", "backfill_state", "expiration", "api_token_rotation"]
+  "capabilities": ["notification_feedback", "backfill_state", "expiration"]
 }
 ```
 
@@ -215,7 +208,7 @@ Clients deduplicate by `event.id`. Servers should persist events before delivery
 
 ## 5. Notifications and feedback
 
-The `type`, `title`, `tag`, `tags`, `description`, `body`, and `url` display fields are all optional. See [Notification Display Fields](user-guide.md#notification-display-fields) in the user guide.
+The `type`, `title`, `tag`, `tags`, `description`, `body`, and `url` display fields are all optional. Desktop notification handling can also use the optional `project`, `handling_prompt`, and `handling_state` fields. See [Notification Display Fields](user-guide.md#notification-display-fields) and [Complete NotificationEvent fields](user-guide.md#1-complete-notificationevent-fields) in the user guide.
 
 The server sends a notification over the device-bound WSS connection:
 
@@ -236,6 +229,13 @@ The server sends a notification over the device-bound WSS connection:
     "severity": "Info",
     "timestamp": "2026-12-10T12:00:00+08:00",
     "url": "https://github.com/org/repo/pull/42",
+    "project": {
+      "name": "repo",
+      "source_id": "org/repo",
+      "path": null
+    },
+    "handling_prompt": "Review PR #42, identify the issue, and implement the necessary fix.",
+    "handling_state": null,
     "raw_payload": null,
     "pid": null,
     "expires_at": null,
@@ -254,6 +254,10 @@ Source variants without payloads are strings: `GitHub`, `GitLab`, `Bitbucket`, `
 `severity` is `Info`, `Warning`, or `Critical`. `raw_payload` is always null on WSS.
 
 `tag` is the backward-compatible single-label field, while `tags` is the optional full multi-label array. New clients display `tag` first followed by `tags`, ignoring empty strings and duplicates. Legacy clients ignore `tags` and continue to display only `tag`. New servers should populate both the first `tag` and the complete `tags` array to serve both generations. This additive extension does not change the protocol version.
+
+`project` is an optional object with optional `name`, `source_id`, and `path` strings. `source_id` is the source's stable project or repository identifier and takes precedence for rule matching and local directory mappings; `name` is the project name; `path` is a local project directory supplied by the source. `handling_prompt` is an optional handling prompt that takes precedence over a rule's prompt template. Clients only display it for the user to copy; the protocol never sends it to a CLI automatically.
+
+`handling_state` is client-maintained launch history containing `opened_at`, `cli_id`, and `project_path`. The client writes it after the operating system accepts a new CLI launch request. It records the last launch request, does not indicate that the CLI is still running or the issue is resolved, and never prevents reopening; notification sources should normally omit it. `project`, `handling_prompt`, and `handling_state` are backward-compatible optional extensions, and the protocol remains v1.
 
 Expired events are stored and may update todos, but produce no popup, sound, marquee, or system alert. Catch-up events already opened or closed on the current device are stored without another alert.
 
@@ -342,7 +346,7 @@ Only one device is unregistered:
 { "v": 1, "type": "device_revoked", "reason": "deleted" }
 ```
 
-The client clears that device's `device_id` and `ws_token` and stops reconnecting. Even if `api_token` remains valid, it must not register again without explicit user confirmation.
+The client clears that device's `device_id`, `ws_token`, and expiration state, then stops reconnecting. It must not register again without username/password authentication.
 
 User credentials are revoked:
 
@@ -350,9 +354,11 @@ User credentials are revoked:
 { "v": 1, "type": "credentials_revoked", "reason": "token_revoked" }
 ```
 
-The client clears affected credentials, stops reconnecting, and asks the user to authenticate. When an `api_token` is revoked because of compromise or a global logout, the server should also revoke every `ws_token` issued under it and close all associated connections.
+The client clears device credentials, stops reconnecting, and asks for username/password authentication. For a credential compromise or global logout, the server revokes every `ws_token` belonging to the user and closes all associated connections. “Sign out all devices” uses this server-side global revocation operation.
 
 Offline clients are rejected on subsequent handshakes and business requests. Revocation must not depend on message delivery or heartbeat cessation.
+
+A handshake 401/403, `error.code=unauthorized`, or an `auth_required` message with a failure reason also clears the local `device_id`, `ws_token`, and expiration state, stops automatic reconnection, and prompts for username/password. Only successful authentication may register or restore a device; automatic device creation is forbidden.
 
 ## 8. Errors
 
@@ -421,23 +427,19 @@ sequenceDiagram
     participant Push as FCM / domestic vendor push
 
     App->>Server: Configure wss:// URL and open unauthenticated WSS /api/v1/ws
-    Server-->>App: auth_required (token / basic)
-    alt Token authentication
-        App->>Server: authenticate (request_id, api_token)
-    else Username/password authentication
-        App->>Server: authenticate (request_id, username, password)
-    end
-    Server-->>App: authenticated (same request_id; new api_token for basic)
+    Server-->>App: auth_required (basic)
+    App->>Server: authenticate (request_id, username, password)
+    Server-->>App: authenticated (same request_id, no user-level token)
     App->>Server: register_device (request_id, platform, push_provider, push_token, name)
-    Server->>Server: Generate device_id/ws_token, persist device, bind current connection
-    Server-->>App: device_registered (same request_id, device_id, ws_token, user)
+    Server->>Server: Require basic auth, generate or restore device_id, issue expiring ws_token
+    Server-->>App: device_registered (same request_id, device_id, ws_token, ws_token_expires_at, user)
     Server-->>App: hello (server_time, missed_events, capabilities)
     App-->>Server: hello (platform, app_version, capabilities)
 
-    opt Both peers support api_token_rotation
-        Server-->>App: api_token_rotated (rotation_id, new api_token, expires_at, old-token grace)
-        App->>App: Validate and persist the new api_token
-        App-->>Server: api_token_rotation_ack (rotation_id)
+    opt Rotate before ws_token expires
+        Server-->>App: ws_token_rotated (rotation_id, new ws_token, expires_at, old-token grace)
+        App->>App: Validate and successfully persist the new ws_token
+        App-->>Server: ws_token_rotation_ack (rotation_id)
     end
 
     opt missed_events > 0
@@ -474,8 +476,8 @@ sequenceDiagram
         Server-->>App: device_revoked (reason)
         Server--xApp: Close WSS with 1008 Policy Violation
         App->>App: Clear device credentials and stop reconnecting
-    else Server revokes user credentials
-        Server->>Server: Invalidate api_token and linked ws_token values first
+    else Server revokes all device sessions for the user
+        Server->>Server: Invalidate every device and ws_token belonging to the user first
         Server-->>App: credentials_revoked (reason)
         Server--xApp: Close WSS with 1008 Policy Violation
         App->>App: Clear affected credentials and stop reconnecting
@@ -495,4 +497,4 @@ curl -X POST localhost:3930/push \
   -d '{"title":"Deploy finished","body":"Build #42 passed","severity":"Info","expires_at":"2027-01-01T12:00:00+08:00"}'
 ```
 
-The Rust demo uses in-memory devices and events and covers authentication, registration, current-connection binding, catch-up, notifications, feedback, expiration, and periodic API token rotation. Rotation defaults to every 300 seconds; set `DEMO_API_TOKEN_ROTATE_SECS` to change it, use `0` to disable it, or use `1` to observe `api_token_rotated` and its ACK quickly. It does not implement production persistence or real FCM/APNs/domestic-provider cloud credentials. Other language examples under `docs/examples/remote-server/` retain the basic local-integration flow.
+The Rust demo uses in-memory devices and events and covers basic authentication, registration, current-connection binding, catch-up, notifications, feedback, expiration, periodic `ws_token` rotation, resend after lost ACK, and revocation. Rotation defaults to every 300 seconds (`DEMO_WS_TOKEN_ROTATE_SECS`, or `0` to disable), token TTL defaults to 600 seconds (`DEMO_WS_TOKEN_TTL_SECS`), and old-token grace defaults to 30 seconds (`DEMO_WS_TOKEN_OLD_GRACE_SECS`). Use a rotation interval of `1` to observe `ws_token_rotated` and ACK quickly. `DELETE /devices/{device_id}` revokes one device and `POST /credentials/revoke` revokes all devices. It does not implement production persistence or real FCM/APNs/domestic-provider cloud credentials. Other language examples under `docs/examples/remote-server/` retain the basic local-integration flow.

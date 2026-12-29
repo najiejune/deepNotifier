@@ -13,7 +13,7 @@ use dn_core::{
     AuthCredentials, AuthRequiredReason, ClientMessage, NotificationEvent,
     NotificationFeedbackAction, Platform, PushProvider, RegisterDeviceRequest,
     RegisterDeviceResponse, ServerAuthMethod, ServerMessage, UpdatePushTokenRequest,
-    CAP_API_TOKEN_ROTATION, CAP_NOTIFICATION_FEEDBACK, CLIENT_CAPABILITIES,
+    CAP_NOTIFICATION_FEEDBACK, CLIENT_CAPABILITIES,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde::Serialize;
@@ -107,7 +107,7 @@ pub struct ServerAuthChallenge {
 #[derive(Debug)]
 enum ConnectionError {
     WsTokenExpired(Option<AuthRequiredReason>),
-    ApiTokenExpired,
+    Unauthorized,
     DeviceRevoked(String),
     CredentialsRevoked(String),
     Other(String),
@@ -131,7 +131,9 @@ impl ConnectionError {
             Self::WsTokenExpired(_) => {
                 "device credentials expired; reauthentication required".into()
             }
-            Self::ApiTokenExpired => "API token expired; reauthentication required".into(),
+            Self::Unauthorized => {
+                "device credentials unauthorized; reauthentication required".into()
+            }
             Self::DeviceRevoked(reason) => format!("device revoked: {reason}"),
             Self::CredentialsRevoked(reason) => format!("credentials revoked: {reason}"),
             Self::Other(error) => error,
@@ -390,11 +392,17 @@ async fn endpoint<R: tauri::Runtime>(
         .ok_or_else(|| "server configuration not found".to_string())
 }
 
-async fn apply_api_token_rotation(
+async fn apply_ws_token_rotation(
     state: &AppState,
     server_id: &str,
-    api_token: String,
+    ws_token: String,
+    ws_token_expires_at: String,
 ) -> Result<(), String> {
+    let expiry = chrono::DateTime::parse_from_rfc3339(&ws_token_expires_at)
+        .map_err(|error| format!("invalid ws_token expiry: {error}"))?;
+    if expiry <= chrono::Utc::now() {
+        return Err("rotated ws_token is already expired".into());
+    }
     let mut config = state.config.write().await;
     let endpoint = config
         .server
@@ -402,8 +410,29 @@ async fn apply_api_token_rotation(
         .iter_mut()
         .find(|endpoint| endpoint.id == server_id)
         .ok_or_else(|| "server configuration was removed".to_string())?;
-    endpoint.api_token = api_token;
-    persistence::save(&state.config_dir, &config);
+    if endpoint.ws_token == ws_token {
+        let current_expiry = chrono::DateTime::parse_from_rfc3339(&endpoint.ws_token_expires_at)
+            .map_err(|_| "current ws_token expiry is invalid".to_string())?;
+        if current_expiry != expiry {
+            return Err("conflicting ws_token rotation".into());
+        }
+        return Ok(());
+    }
+    let previous_token = std::mem::replace(&mut endpoint.ws_token, ws_token);
+    let previous_expiry = std::mem::replace(&mut endpoint.ws_token_expires_at, expiry.to_rfc3339());
+    let snapshot = config.clone();
+    if let Err(error) = persistence::try_save(&state.config_dir, &snapshot) {
+        if let Some(endpoint) = config
+            .server
+            .endpoints
+            .iter_mut()
+            .find(|endpoint| endpoint.id == server_id)
+        {
+            endpoint.ws_token = previous_token;
+            endpoint.ws_token_expires_at = previous_expiry;
+        }
+        return Err(error);
+    }
     Ok(())
 }
 
@@ -803,7 +832,7 @@ async fn next_ws(stream: &mut WsStream) -> Result<ServerMessage, ConnectionError
 
 fn response_error(code: &str, message: String) -> ConnectionError {
     match code {
-        "unauthorized" => ConnectionError::ApiTokenExpired,
+        "unauthorized" => ConnectionError::Unauthorized,
         "device_revoked" => ConnectionError::DeviceRevoked(message),
         "credentials_revoked" => ConnectionError::CredentialsRevoked(message),
         _ => ConnectionError::Other(message),
@@ -844,7 +873,7 @@ async fn request_ws(
 async fn register_device<R: tauri::Runtime>(
     conn: &MobileConn<R>,
     server_id: &str,
-    credentials: Option<AuthCredentials>,
+    credentials: AuthCredentials,
 ) -> Result<WsStream, ConnectionError> {
     let current = endpoint(conn, server_id).await?;
     let (push_provider, push_token) = {
@@ -854,19 +883,15 @@ async fn register_device<R: tauri::Runtime>(
             cfg.server.push_token.clone(),
         )
     };
-    let credentials = match credentials {
-        Some(credentials) => credentials,
-        None if !current.api_token.trim().is_empty() => AuthCredentials::Token {
-            api_token: current.api_token.clone(),
-        },
-        None => return Err(ConnectionError::Other("api_token not configured".into())),
-    };
     let mut stream = open_ws(&current, "").await?;
     match next_ws(&mut stream).await? {
-        ServerMessage::AuthRequired { .. } => {}
+        ServerMessage::AuthRequired {
+            method: ServerAuthMethod::Basic,
+            ..
+        } => {}
         _ => {
             return Err(ConnectionError::Other(
-                "server did not send auth_required".into(),
+                "server did not require basic authentication".into(),
             ))
         }
     }
@@ -881,24 +906,10 @@ async fn register_device<R: tauri::Runtime>(
         },
     )
     .await?;
-    let api_token = match authenticated {
-        ServerMessage::Authenticated { api_token, .. } => api_token,
-        _ => {
-            return Err(ConnectionError::Other(
-                "expected authenticated response".into(),
-            ))
-        }
-    };
-    if let Some(api_token) = api_token {
-        let mut cfg = conn.state.config.write().await;
-        let endpoint = cfg
-            .server
-            .endpoints
-            .iter_mut()
-            .find(|endpoint| endpoint.id == server_id)
-            .ok_or_else(|| ConnectionError::Other("server configuration was removed".into()))?;
-        endpoint.api_token = api_token;
-        persistence::save(&conn.state.config_dir, &cfg);
+    if !matches!(authenticated, ServerMessage::Authenticated { .. }) {
+        return Err(ConnectionError::Other(
+            "expected authenticated response".into(),
+        ));
     }
 
     let register_request_id = uuid::Uuid::new_v4().to_string();
@@ -909,6 +920,7 @@ async fn register_device<R: tauri::Runtime>(
             v: 1,
             request_id: register_request_id.clone(),
             registration: RegisterDeviceRequest {
+                device_id: (!current.device_id.is_empty()).then_some(current.device_id),
                 platform: PLATFORM,
                 push_provider: if push_token.is_empty() {
                     None
@@ -936,8 +948,21 @@ async fn register_device<R: tauri::Runtime>(
     let RegisterDeviceResponse {
         device_id,
         ws_token,
+        ws_token_expires_at,
         user,
     } = registration;
+    if device_id.trim().is_empty() || ws_token.trim().is_empty() {
+        return Err(ConnectionError::Other(
+            "server returned an empty device credential".into(),
+        ));
+    }
+    let expiry = chrono::DateTime::parse_from_rfc3339(&ws_token_expires_at)
+        .map_err(|error| ConnectionError::Other(format!("invalid ws_token expiry: {error}")))?;
+    if expiry <= chrono::Utc::now() {
+        return Err(ConnectionError::Other(
+            "server returned an expired ws_token".into(),
+        ));
+    }
     let updated = {
         let mut cfg = conn.state.config.write().await;
         let endpoint = cfg
@@ -948,13 +973,14 @@ async fn register_device<R: tauri::Runtime>(
             .ok_or_else(|| ConnectionError::Other("server configuration was removed".into()))?;
         endpoint.device_id = device_id;
         endpoint.ws_token = ws_token;
+        endpoint.ws_token_expires_at = expiry.to_rfc3339();
         endpoint.username = user
             .as_ref()
             .map(|user| user.username.clone())
             .unwrap_or_default();
         endpoint.display_name = user.and_then(|user| user.display_name).unwrap_or_default();
         let endpoint = endpoint.clone();
-        persistence::save(&conn.state.config_dir, &cfg);
+        persistence::try_save(&conn.state.config_dir, &cfg).map_err(ConnectionError::Other)?;
         endpoint
     };
     refresh_status(conn, &updated).await;
@@ -1150,32 +1176,30 @@ async fn discover_auth_method(endpoint: &ServerEndpoint) -> Result<ServerAuthMet
     }
 }
 
-enum Recovery {
-    Connected(WsStream),
-    Reauthenticate,
+async fn clear_device_credentials<R: tauri::Runtime>(
+    conn: &MobileConn<R>,
+    server_id: &str,
+) -> Result<(), String> {
+    let mut config = conn.state.config.write().await;
+    let endpoint = config
+        .server
+        .endpoints
+        .iter_mut()
+        .find(|endpoint| endpoint.id == server_id)
+        .ok_or_else(|| "server configuration not found".to_string())?;
+    endpoint.device_id.clear();
+    endpoint.ws_token.clear();
+    endpoint.ws_token_expires_at.clear();
+    persistence::try_save(&conn.state.config_dir, &config)
 }
 
 async fn recover_authentication<R: tauri::Runtime>(
     conn: &MobileConn<R>,
     server_id: &str,
-    renew_device: bool,
-    mut reason: Option<AuthRequiredReason>,
-) -> Result<Recovery, String> {
-    if renew_device {
-        match register_device(conn, server_id, None).await {
-            Ok(stream) => {
-                tracing::info!("device credentials renewed for server {server_id}");
-                return Ok(Recovery::Connected(stream));
-            }
-            Err(ConnectionError::ApiTokenExpired) => {
-                reason = Some(AuthRequiredReason::TokenExpired);
-            }
-            Err(error) => return Err(error.message()),
-        }
-    }
-
-    let endpoint = endpoint(conn, server_id).await?;
-    let auth_method = discover_auth_method(&endpoint).await?;
+    reason: Option<AuthRequiredReason>,
+) -> Result<(), String> {
+    clear_device_credentials(conn, server_id).await?;
+    let auth_method = ServerAuthMethod::Basic;
     save_discovered_auth(conn, server_id, auth_method).await?;
     let challenge = ServerAuthChallenge {
         server_id: server_id.to_string(),
@@ -1194,8 +1218,7 @@ async fn recover_authentication<R: tauri::Runtime>(
     };
     let _ = conn.app.emit("server-status", &snapshot);
     let _ = conn.app.emit("server-auth-required", &challenge);
-
-    Ok(Recovery::Reauthenticate)
+    Ok(())
 }
 
 async fn apply_revocation<R: tauri::Runtime>(
@@ -1216,8 +1239,8 @@ async fn apply_revocation<R: tauri::Runtime>(
         };
         endpoint.device_id.clear();
         endpoint.ws_token.clear();
+        endpoint.ws_token_expires_at.clear();
         if credentials {
-            endpoint.api_token.clear();
             endpoint.username.clear();
             endpoint.display_name.clear();
         }
@@ -1245,34 +1268,25 @@ async fn run_connection<R: tauri::Runtime>(
         match result {
             Ok(()) => return,
             Err(ConnectionError::WsTokenExpired(reason)) => {
-                match recover_authentication(&conn, &server_id, true, reason).await {
-                    Ok(Recovery::Connected(stream)) => {
-                        registered_stream = Some(stream);
-                        backoff = 1;
-                        continue;
-                    }
-                    Ok(Recovery::Reauthenticate) => return,
-                    Err(error) => {
-                        tracing::warn!("credential renewal failed ({server_id}): {error}");
-                        set_status(&conn, &server_id, ConnState::Offline, Some(error)).await;
-                    }
+                let reason = reason.or(Some(AuthRequiredReason::TokenExpired));
+                if let Err(error) = recover_authentication(&conn, &server_id, reason).await {
+                    tracing::warn!("authentication discovery failed ({server_id}): {error}");
+                    set_status(&conn, &server_id, ConnState::Offline, Some(error)).await;
                 }
+                return;
             }
-            Err(ConnectionError::ApiTokenExpired) => {
-                match recover_authentication(
+            Err(ConnectionError::Unauthorized) => {
+                if let Err(error) = recover_authentication(
                     &conn,
                     &server_id,
-                    false,
-                    Some(AuthRequiredReason::TokenExpired),
+                    Some(AuthRequiredReason::Unauthorized),
                 )
                 .await
                 {
-                    Ok(_) => return,
-                    Err(error) => {
-                        tracing::warn!("authentication discovery failed ({server_id}): {error}");
-                        set_status(&conn, &server_id, ConnState::Offline, Some(error)).await;
-                    }
+                    tracing::warn!("authentication discovery failed ({server_id}): {error}");
+                    set_status(&conn, &server_id, ConnState::Offline, Some(error)).await;
                 }
+                return;
             }
             Err(ConnectionError::DeviceRevoked(reason)) => {
                 apply_revocation(&conn, &server_id, false, reason).await;
@@ -1368,7 +1382,6 @@ async fn run_session<R: tauri::Runtime>(
         .await
         .insert(server_id.to_string(), feedback_wake);
     let mut server_supports_feedback = false;
-    let mut server_supports_api_token_rotation = false;
 
     loop {
         let next = tokio::select! {
@@ -1404,9 +1417,6 @@ async fn run_session<R: tauri::Runtime>(
                         server_supports_feedback = capabilities
                             .iter()
                             .any(|capability| capability == CAP_NOTIFICATION_FEEDBACK);
-                        server_supports_api_token_rotation = capabilities
-                            .iter()
-                            .any(|capability| capability == CAP_API_TOKEN_ROTATION);
                         tracing::info!(
                             "server hello at {server_time}, missed={missed_events}, capabilities={capabilities:?}"
                         );
@@ -1476,31 +1486,29 @@ async fn run_session<R: tauri::Runtime>(
                             ))
                             .await;
                     }
-                    ServerMessage::ApiTokenRotated {
+                    ServerMessage::WsTokenRotated {
                         rotation_id,
-                        api_token,
+                        ws_token,
                         expires_at,
                         old_token_grace_seconds,
                         ..
                     } => {
-                        if !server_supports_api_token_rotation {
+                        if rotation_id.trim().is_empty() || ws_token.trim().is_empty() {
                             tracing::warn!(
-                                "ignoring API token rotation without capability negotiation"
+                                "ignoring ws_token rotation with an empty rotation ID or token"
                             );
                             continue;
                         }
-                        if rotation_id.trim().is_empty() || api_token.trim().is_empty() {
-                            return Err(
-                                "invalid API token rotation: empty rotation_id or api_token".into(),
+                        if let Err(error) =
+                            apply_ws_token_rotation(&conn.state, &server_id, ws_token, expires_at)
+                                .await
+                        {
+                            tracing::warn!(
+                                "ws_token rotation was not persisted for {server_id}: {error}"
                             );
+                            continue;
                         }
-                        let expiry = chrono::DateTime::parse_from_rfc3339(&expires_at)
-                            .map_err(|error| format!("invalid API token expiry: {error}"))?;
-                        if expiry <= Local::now() {
-                            return Err("rotated API token is already expired".into());
-                        }
-                        apply_api_token_rotation(&conn.state, &server_id, api_token).await?;
-                        let ack = ClientMessage::ApiTokenRotationAck {
+                        let ack = ClientMessage::WsTokenRotationAck {
                             v: 1,
                             rotation_id: rotation_id.clone(),
                         };
@@ -1511,13 +1519,11 @@ async fn run_session<R: tauri::Runtime>(
                                     .into(),
                             ))
                             .await
-                            .map_err(|error| {
-                                format!("ws API token rotation ack failed: {error}")
-                            })?;
+                            .map_err(|error| format!("ws_token rotation ack failed: {error}"))?;
                         tracing::info!(
                             rotation_id,
                             old_token_grace_seconds,
-                            "API token rotated and persisted"
+                            "ws_token rotated and persisted"
                         );
                     }
                     ServerMessage::Ping { ts, .. } => {
@@ -1792,9 +1798,9 @@ pub async fn mobile_server_update_url<R: tauri::Runtime>(
             return Err("server configuration not found".into());
         };
         endpoint.server_url = server_url;
-        endpoint.api_token.clear();
         endpoint.device_id.clear();
         endpoint.ws_token.clear();
+        endpoint.ws_token_expires_at.clear();
         endpoint.username.clear();
         endpoint.display_name.clear();
         let endpoint = endpoint.clone();
@@ -1902,32 +1908,18 @@ pub async fn mobile_server_clear_certificate<R: tauri::Runtime>(
 pub async fn mobile_server_register<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
     server_id: String,
-    auth_method: ServerAuthMethod,
-    api_token: String,
     username: String,
     password: String,
 ) -> Result<(), String> {
     let conn = get_conn(&app)?;
     endpoint(&conn, &server_id).await?;
     disconnect(&conn, &server_id).await;
-    let credentials = match auth_method {
-        ServerAuthMethod::Token => {
-            if api_token.trim().is_empty() {
-                return Err("api_token is required".into());
-            }
-            AuthCredentials::Token {
-                api_token: api_token.trim().to_string(),
-            }
-        }
-        ServerAuthMethod::Basic => {
-            if username.trim().is_empty() || password.is_empty() {
-                return Err("username and password are required".into());
-            }
-            AuthCredentials::Basic {
-                username: username.trim().to_string(),
-                password,
-            }
-        }
+    if username.trim().is_empty() || password.is_empty() {
+        return Err("username and password are required".into());
+    }
+    let credentials = AuthCredentials::Basic {
+        username: username.trim().to_string(),
+        password,
     };
     let updated = {
         let mut cfg = conn.state.config.write().await;
@@ -1939,22 +1931,29 @@ pub async fn mobile_server_register<R: tauri::Runtime>(
         else {
             return Err("server configuration not found".into());
         };
-        endpoint.auth_method = auth_method;
-        if let AuthCredentials::Token { api_token } = &credentials {
-            endpoint.api_token = api_token.clone();
-        }
-        endpoint.device_id.clear();
-        endpoint.ws_token.clear();
-        endpoint.username.clear();
-        endpoint.display_name.clear();
+        endpoint.auth_method = ServerAuthMethod::Basic;
         let endpoint = endpoint.clone();
         persistence::save(&conn.state.config_dir, &cfg);
         endpoint
     };
     refresh_status(&conn, &updated).await;
-    let stream = register_device(&conn, &server_id, Some(credentials))
-        .await
-        .map_err(ConnectionError::message)?;
+    let stream = match register_device(&conn, &server_id, credentials).await {
+        Ok(stream) => stream,
+        Err(error @ (ConnectionError::Unauthorized | ConnectionError::WsTokenExpired(_))) => {
+            let reason = match &error {
+                ConnectionError::WsTokenExpired(reason) => {
+                    reason.or(Some(AuthRequiredReason::TokenExpired))
+                }
+                _ => Some(AuthRequiredReason::Unauthorized),
+            };
+            let message = error.message();
+            if let Err(recovery_error) = recover_authentication(&conn, &server_id, reason).await {
+                return Err(recovery_error);
+            }
+            return Err(message);
+        }
+        Err(error) => return Err(error.message()),
+    };
     let (tx, rx) = tokio::sync::oneshot::channel();
     conn.stop_txs.lock().await.insert(server_id.clone(), tx);
     tauri::async_runtime::spawn(run_connection(conn, server_id, rx, Some(stream)));

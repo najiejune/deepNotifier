@@ -7,9 +7,13 @@ interface DialogProps {
   onClose: () => void;
   closeDisabled?: boolean;
   wide?: boolean;
+  large?: boolean;
 }
 
-export function Dialog({ title, children, onClose, closeDisabled = false, wide = false }: DialogProps) {
+export function Dialog({ title, children, onClose, closeDisabled = false, wide = false, large = false }: DialogProps) {
+  const sizeClass = large
+    ? "max-h-[calc(100dvh-1rem)] max-w-[760px]"
+    : `max-h-[85dvh] ${wide ? "max-w-[680px]" : "max-w-[480px]"}`;
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape" && !closeDisabled) onClose();
@@ -31,9 +35,9 @@ export function Dialog({ title, children, onClose, closeDisabled = false, wide =
         role="dialog"
         aria-modal="true"
         aria-label={title}
-        className={`relative flex max-h-[85dvh] w-full flex-col rounded-lg border border-border-default bg-bg-base shadow-lg max-sm:max-w-full max-sm:rounded-b-none ${wide ? "max-w-[680px]" : "max-w-[480px]"}`}
+        className={`relative flex w-full flex-col rounded-lg border border-border-default bg-bg-base shadow-lg max-sm:max-w-full max-sm:rounded-b-none ${sizeClass}`}
       >
-        <header className="flex shrink-0 items-center justify-between gap-3 border-b border-border-subtle px-5 py-4">
+        <header className={`flex shrink-0 items-center justify-between gap-3 border-b border-border-subtle px-5 ${large ? "py-3" : "py-4"}`}>
           <h2 className="text-sm font-semibold">{title}</h2>
           <button
             type="button"
@@ -45,7 +49,7 @@ export function Dialog({ title, children, onClose, closeDisabled = false, wide =
             <X size={16} />
           </button>
         </header>
-        <div className="min-h-0 overflow-y-auto p-5 max-sm:pb-[calc(1.25rem+env(safe-area-inset-bottom))]">
+        <div className={`min-h-0 overflow-y-auto max-sm:pb-[calc(1.25rem+env(safe-area-inset-bottom))] ${large ? "p-4" : "p-5"}`}>
           {children}
         </div>
       </section>

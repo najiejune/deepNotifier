@@ -233,16 +233,16 @@ export interface HookInstallResult {
 
 export type ServerConnState = "offline" | "connecting" | "online";
 
-export type ServerAuthMethod = "token" | "basic";
+export type ServerAuthMethod = "basic";
 export type ServerAuthRequiredReason = "token_expired" | "token_revoked" | "unauthorized";
 
 export interface ServerEndpoint {
   id: string;
   server_url: string;
-  api_token: string;
   auth_method: ServerAuthMethod;
   device_id: string;
   ws_token: string;
+  ws_token_expires_at: string;
   username: string;
   display_name: string;
   tls_ca_pem: string;
@@ -279,11 +279,67 @@ export interface ServerStatus {
   auth_challenge?: ServerAuthChallenge | null;
 }
 
+export interface NotificationHandlingRule {
+  id: string;
+  name: string;
+  enabled: boolean;
+  source?: string;
+  project?: string;
+  event_type?: string;
+  tags: string[];
+  cli_id: string;
+  prompt_template: string;
+}
+
+export interface NotificationProjectMapping {
+  source: string;
+  project: string;
+  path: string;
+  last_used_at: string;
+}
+
+export interface NotificationHandlingConfig {
+  enabled: boolean;
+  default_rule_initialized: boolean;
+  default_cli_id?: string;
+  terminal: string;
+  rules: NotificationHandlingRule[];
+  project_mappings: NotificationProjectMapping[];
+}
+
+export interface CliHandlingOption {
+  id: string;
+  name: string;
+}
+
+export interface NotificationHandlingOptions {
+  enabled: boolean;
+  cli_tools: CliHandlingOption[];
+  default_cli_id?: string;
+  matched_rule?: NotificationHandlingRule;
+  project?: NotificationProject;
+  prompt: string;
+  rule_error?: string;
+}
+
+export interface CliProjectCandidate {
+  name: string;
+  path: string;
+  last_used_at?: string;
+  source: string;
+}
+
+export interface NotificationTerminal {
+  id: string;
+  available: boolean;
+}
+
 export interface AppConfig {
   general: GeneralConfig;
   webhook: WebhookConfig;
   poll: PollConfig;
   notification: NotificationConfig;
+  notification_handling: NotificationHandlingConfig;
   dnd: DndConfig;
   timer: TimerConfig;
   marquee: MarqueeConfig;
@@ -318,6 +374,18 @@ export interface NotificationDisplayStyles {
   body?: NotificationFieldStyle;
 }
 
+export interface NotificationProject {
+  name?: string;
+  source_id?: string;
+  path?: string;
+}
+
+export interface NotificationHandlingState {
+  opened_at: string;
+  cli_id: string;
+  project_path: string;
+}
+
 export interface NotificationEvent {
   id: string;
   source: NotificationSource;
@@ -334,6 +402,9 @@ export interface NotificationEvent {
   url?: string;
   todo?: TodoEvent;
   expires_at?: string;
+  project?: NotificationProject;
+  handling_prompt?: string;
+  handling_state?: NotificationHandlingState;
   device_state?: NotificationDeviceState;
   styles?: NotificationDisplayStyles;
 }

@@ -210,7 +210,7 @@ The Agent name is always shown. With both switches off, the title contains only 
 
 Agent tools pause and wait for your approval before running commands. Enable "Approval Timeout Alert" and set a duration (seconds): if an approval stays pending longer than that, deepNotifier alerts you.
 
-> Clicking the body of a toast card opens a standalone detail window without opening the deepNotifier main window. Clicking ✕ only dismisses the card. Source-process focusing is currently disabled.
+> Clicking the body of a toast card opens a standalone detail window without opening the deepNotifier main window. Remaining cards stay visible in the bottom-right corner. Clicking ✕ only dismisses the card. Source-process focusing is currently disabled.
 
 ---
 
@@ -262,6 +262,42 @@ Popup display duration is configured per severity level (**Settings → Notifica
 | Critical | 0 seconds |
 
 > A duration of 0 means the card never auto-dismisses and can only be closed manually via ✕.
+
+---
+
+## Notification Handling (Desktop)
+
+Notification handling opens a new CLI session in a project directory so you can continue working on the issue behind a notification. Handling actions appear only for notifications that match an enabled handling rule. After a match, a new session starts only when you click **Open CLI** in the notification details; receiving a notification or matching a rule never starts one automatically. It does not locate or resume the session that produced the notification, and it never automatically prefills, copies, or sends the prompt.
+
+On first launch, after resetting configuration, or the first upgrade of an existing configuration with no rules, the configuration contains one `deepReview` rule. It matches only `tag = deepReview` and leaves the CLI empty so the user chooses one each time in the handling dialog. Existing custom rules are preserved, and the default-rule migration runs only once. Upgrading also corrects the `deepReivew` typo in the previous built-in rule.
+
+### Open a CLI from notification details
+
+1. Go to **Settings → Notification Handling**, enable the feature, and optionally choose a default CLI and terminal.
+2. Open the details of a notification that matches a rule and click **Open CLI to handle**. Choose a CLI in the dialog that opens; only installed, supported CLIs appear in the list.
+3. Enter the project name and local project directory in the same dialog, or use **Browse directories**. A valid directory supplied by the notification or a saved mapping is filled automatically. Claude Code and Codex can also offer candidates discovered from their own history.
+4. Review and edit the handling prompt, click **Copy prompt**, then click **Open CLI**. Paste, review, and send the prompt yourself in the new session.
+5. To reuse the selection, click **Save as rule**. Opening a CLI once does not change existing rules.
+
+After the operating system accepts a launch request, the notification shows **Last CLI open requested** and records the request time, CLI, and project directory. This is only launch history: it does not indicate that the CLI is still running, and **Reopen CLI** remains available. Process-creation failures appear directly in the panel. Launch arguments, launcher exit codes, and available stdout/stderr are written to the log; output from a CLI running inside an external terminal may be unavailable.
+
+### Handling rules
+
+Rules are evaluated from top to bottom, and the first enabled rule matching every configured condition wins. When no enabled rule matches, neither the notification card nor its details show handling actions, and the backend rejects CLI launch requests:
+
+- **Source**: use `github`, `gitlab`, `bitbucket`, `custom`, `poll`, `hook`, `timer`, `pomodoro`, or `system`. Use `poll:<endpoint name>` or `hook:<CLI ID>` for a specific source. `hook` and `poll` match every notification in their respective source category.
+- **Project**: matches the notification's `project.source_id` or `project.name`.
+- **Event type**: matches `event_type`.
+- **Tags**: any configured value can match; both `tag` and `tags` participate.
+- Different conditions are combined with AND. Empty conditions match anything, and text comparisons are case-insensitive. A rule can select an installed CLI or leave it empty for the user to choose each time; the default CLI must also be installed.
+
+Prompts use this priority: the notification's `handling_prompt` → the matched rule's prompt template → a default prompt generated from the notification. Templates support `{{title}}`, `{{body}}`, `{{project}}`, `{{source}}`, `{{event_type}}`, and `{{tags}}`.
+
+### Project mappings
+
+- Every accepted CLI launch request saves the selected directory as the project's last-used mapping and fills it on the next notification. Individual mappings can be cleared under **Settings → Notification Handling → Project mappings**.
+- Directories discovered from CLI history are candidates that require an explicit selection in the notification details.
+- CLIs launch through a supported-program allowlist with separate arguments; project paths are not concatenated into arbitrary user-supplied commands.
 
 ---
 
@@ -445,9 +481,12 @@ The table describes the complete event structure. “Required on WSS” applies 
 | `pid` | number or null | No | Not displayed; retains source-process information |
 | `todo` | object or null | No | Drives todo ingestion and updates rather than a generic detail field |
 | `expires_at` | string (RFC 3339) or null | No | Controls reminders after expiration; not displayed directly |
+| `project` | object or null | No | Supplies project identity and path information for handling-rule matching and directory resolution |
+| `handling_prompt` | string or null | No | Displays an editable, copyable handling prompt and takes precedence over rule templates |
+| `handling_state` | object or null | No | Records the last CLI launch-request time, CLI ID, and project directory; it does not indicate that the CLI is still running or that the issue is resolved |
 | `device_state` | object or null | No | Controls popup/viewed state and duplicate-reminder suppression |
 
-A `todo` can contain `id`, `text`, `due_date`, and `completed`. `device_state` can contain `opened_at`, `closed_at`, and `popup_shown`: `popup_shown` controls the “Popup not clicked” badge, while `opened_at` changes it to “Viewed”.
+A `todo` can contain `id`, `text`, `due_date`, and `completed`. `project` can contain optional `name`, `source_id`, and `path` fields. `source_id` is preferred for rule matching and directory mapping, with `name` as the fallback; `path` must be an existing local absolute directory when opening a CLI. `handling_state` contains `opened_at` (RFC 3339), `cli_id`, and `project_path`; the client maintains it after the operating system accepts a launch request, and notification sources should normally omit it. `device_state` can contain `opened_at`, `closed_at`, and `popup_shown`: `popup_shown` controls the “Popup not clicked” badge, while `opened_at` changes it to “Viewed”.
 
 ### 2. Notification detail rules
 
@@ -528,7 +567,13 @@ Defaults are merged per field and per color property. An Agent's explicit `type`
   "tags": ["automation", "production"],
   "description": "The external Agent Hook rule completed task analysis and state transitions.",
   "body": "Execution details:\n- Source: external Agent Hook trigger (#HK-0824)\n- Flow: triggered → analyzed → updated → completed\n- Result: Success\n\nExecution log:\n[10:42:00] Callback received\n[10:42:05] Node analysis started\n[10:42:12] State updated to Success",
-  "url": "https://example.com/tasks/HK-0824"
+  "url": "https://example.com/tasks/HK-0824",
+  "project": {
+    "name": "deepNotifier",
+    "source_id": "najiejune/deepNotifier",
+    "path": "/home/alice/projects/deepNotifier"
+  },
+  "handling_prompt": "Review the result of task HK-0824 and check whether any issues still need attention."
 }
 ```
 
@@ -567,7 +612,11 @@ curl -X POST http://127.0.0.1:3927/webhook/custom \
     "tag": "Agent Hook",
     "description": "All execution nodes were updated.",
     "body": "Result: Success",
-    "url": "https://example.com/tasks/HK-0824"
+    "url": "https://example.com/tasks/HK-0824",
+    "project_name": "deepNotifier",
+    "source_project_id": "najiejune/deepNotifier",
+    "cwd": "/home/alice/projects/deepNotifier",
+    "handling_prompt": "Verify the automation task result."
   }'
 ```
 
@@ -579,6 +628,8 @@ Compatibility aliases:
 - `link` is accepted as an input alias for `url`.
 
 New integrations should use the canonical `type` and `url` fields rather than aliases.
+
+Custom webhooks accept notification-handling fields in two forms: nested `project.name`, `project.source_id`, `project.path` plus top-level `handling_prompt`, or flat `project_name`, `source_project_id`, `cwd`, and `handling_prompt`. A string `project` is also accepted as the project name, and `handling.prompt` as the prompt. WSS uses the standard nested `project` object and top-level `handling_prompt`.
 
 ### 5. WSS and system push
 
@@ -600,6 +651,8 @@ The following metadata remains available for presentation and scheduling, outsid
 - `timestamp`: notification time.
 - `id`: deduplication across WSS, catch-up, and push.
 - `expires_at` and `device_state`: alert and feedback behavior.
+- `project` and `handling_prompt`: project identity, directory, and prompt information for desktop notification handling.
+- `handling_state`: local CLI launch state, separate from issue-resolution state.
 
 The UI hides empty badges and link buttons. Existing notifications without the new fields deserialize with defaults and require no history migration.
 
@@ -622,7 +675,7 @@ The mobile client keeps the core experience:
 
 On Android, open **Settings → Notification Alerts** to enable voice announcements, select an engine and preview it. System TTS uses the device's installed speech engine and voice data. Selecting Kokoro before its package is installed opens a confirmation dialog; the approximately 132 MB archive is downloaded only after confirmation. Installation state, download progress and errors are shown in the same section. Both engines follow the app volume and DND state, and remote WebSocket alerts use the same speech path as local events.
 
-The mobile client uses bottom navigation and a simplified settings hierarchy. Desktop-only features are not available: local Webhook/Todo listeners, notification/todo polling, Pomodoro, app-specific DND schedules, scrolling marquee, toast popup cards, Agent Hook management and custom sounds. Agent alerts produced by a desktop can still be relayed to mobile through the remote server. Mobile startup ignores any enabled local listeners or pollers left in a migrated desktop configuration.
+The mobile client uses bottom navigation and a simplified settings hierarchy. Desktop-only features are not available: local Webhook/Todo listeners, notification/todo polling, notification handling, Pomodoro, app-specific DND schedules, scrolling marquee, toast popup cards, Agent Hook management and custom sounds. Agent alerts produced by a desktop can still be relayed to mobile through the remote server. Mobile startup ignores any enabled local listeners or pollers left in a migrated desktop configuration.
 
 ### How It Works
 
@@ -650,9 +703,9 @@ With a remote subscription, **deepNotifier actively connects to a server that yo
 
 1. Enter the **Server URL** at the top, for example `wss://alert.example.com` or `wss://192.168.1.10:3930`. TLS is required in every environment; cleartext HTTP/WS is rejected.
 2. Enter the server root URL; **do not append** `/api/v1/ws`. An `https://` address is normalized to `wss://`, and a trailing `/` is optional.
-3. Click **Add Server**. The app connects to `/api/v1/ws` without a token, waits for `auth_required`, then opens the dialog for that server's selected `token` or `basic` flow.
-4. Authentication and registration reuse the same WSS connection. The app saves `device_id` and `ws_token`, and the server binds the current connection without another reconnect. Each server card independently shows connection state, device ID, username, display name and errors.
-5. Repeat these steps to add multiple servers. URLs, authentication methods, API tokens, device credentials, reconnection and catch-up watermarks are isolated per server; connecting or disconnecting one does not affect the others.
+3. Click **Add Server**. The app connects to `/api/v1/ws` without a token, waits for `auth_required`, then opens the username/password dialog for `basic` authentication. The earlier `token` flow is outside the current protocol.
+4. Authentication and registration reuse the same WSS connection. The app saves `device_id`, `ws_token`, and `ws_token_expires_at`, and the server binds the current connection without another reconnect. Each server card independently shows connection state, device ID, username, display name and errors.
+5. Repeat these steps to add multiple servers. URLs, device credentials, reconnection and catch-up watermarks are isolated per server; connecting or disconnecting one does not affect the others.
 6. **Auto Connect** reconnects every registered server at startup; mobile also reconnects them after returning to the foreground. You can connect, disconnect, reauthenticate or remove each server independently. Removal attempts to unregister that device and deletes its local credentials.
 7. Click **Edit Address** to change a server URL directly. Saving disconnects the old server, clears its device credentials, and discovers the authentication method from the new address. The custom CA is retained. If the new address uses a different certificate, click **Replace Certificate** and select the new PEM root CA; the old certificate is replaced only after the new file passes validation.
 
@@ -686,7 +739,7 @@ The URL and CA are validated first. If the address already exists, the terminal 
 
 Generated results exist only in the current page's memory and are cleared on restart. Download each of the three files and keep it yourself; exports never overwrite existing files, and downloaded files are not deleted on restart. CA and server certificate validity can be set independently from 1 to 36500 days (defaults: 3650 and 825 days respectively); the server certificate cannot outlive the CA. The private key is never saved in deepNotifier's configuration. After deploying the server certificate and key, import the root CA into the relevant server and click **Reauthenticate**, or reconnect if already registered. The custom CA supplements the system roots only for deepNotifier's authentication, registration, catch-up and WebSocket traffic. It does not modify the OS certificate store or disable certificate/hostname verification. For an existing certificate, ensure its SAN contains the hostname or IP used in the URL.
 
-Credential recovery is automatic where possible. After a WebSocket handshake 401/403 or an `auth_required` message with a `reason`, the app reauthenticates and registers over WSS with the existing API token, replacing its `ws_token`. Only an `unauthorized` response during authentication or catch-up opens this page for user authentication. An explicit `device_revoked` or `credentials_revoked` message stops reconnecting and never automatically registers again. Ordinary network failures do not open the dialog.
+After a WebSocket handshake 401/403, an `auth_required` message with a `reason`, an `unauthorized` business error, or `device_revoked` / `credentials_revoked`, the app clears local device credentials and stops reconnecting. Click **Reauthenticate** and enter a username and password; only successful server validation can register a new device or restore the previous one. The app never uses an old token for silent registration and never creates a device automatically. Ordinary network failures do not open the dialog. If an old configuration lacks `ws_token_expires_at`, or its timestamp is invalid or in the local past, the app still asks the platform to validate it instead of declaring it invalid locally. A new server immediately rotates an accepted legacy token into an expiring one; existing devices can retain the legacy flow with an older server that does not support rotation.
 
 > HTTPS/WSS is always required between deepNotifier and the server entry point. A backend may listen on local HTTP only, but Nginx or another reverse proxy must load the server certificate and key, provide TLS externally, and forward WebSocket Upgrade correctly. Desktop and mobile enforce the same restriction.
 
@@ -694,9 +747,9 @@ Credential recovery is automatic where possible. After a WebSocket handshake 401
 
 | Message | Requirement | Purpose |
 |---------|-------------|---------|
-| `auth_required` / `authenticate` | Required | Advertise and complete token or username/password authentication over WSS |
-| `register_device` / `device_registered` | Required | Register on the same WSS, issue `ws_token`, and bind the current connection |
-| `api_token_rotated` / `api_token_rotation_ack` | Recommended | Rotate the user-level `api_token`; the client persists it before acknowledging, while the connection and `ws_token` stay unchanged |
+| `auth_required` / `authenticate` | Required | Advertise and complete username/password authentication over WSS |
+| `register_device` / `device_registered` | Required | Register or restore on the same basic-authenticated WSS, issue an expiring `ws_token`, and bind the current connection |
+| `ws_token_rotated` / `ws_token_rotation_ack` | Required in production | Rotate the device-session token; the client persists it before acknowledging, and the old token is valid only during its grace period |
 | `catch_up` / `events` | Required in production | Return at most 200 events in chronological order with optional per-device interaction state |
 | `unregister_device` / `operation_succeeded` | Recommended | Client-initiated device unregistration |
 | `update_push_token` / `operation_succeeded` | For native push | Update an FCM or domestic-vendor token with its `push_provider` |
@@ -705,17 +758,17 @@ Credential recovery is automatic where possible. After a WebSocket handshake 401
 | `GET /healthz` | Deployment only | Optional infrastructure health check, not a WSS business message |
 | `POST /push` | Demo only | Simulate a business event; not part of the formal client protocol |
 
-Every WSS protocol JSON message contains the numeric field `"v": 1`; event and other time fields use RFC 3339 with a timezone, while heartbeat `ts` is a Unix timestamp in seconds. `request_id` correlates requests and responses, while errors use `error.code` and `retryable`. The API token is user-level credentials, while `ws_token` is device-level credentials; do not interchange them.
+Every WSS protocol JSON message contains the numeric field `"v": 1`; event and other time fields use RFC 3339 with a timezone, while heartbeat `ts` is a Unix timestamp in seconds. `request_id` correlates requests and responses, while errors use `error.code` and `retryable`. `ws_token` is the sole device-session credential and must support expiration, rotation, and revocation; username/password is used only for registration and reauthentication.
 
 #### 3. Initial authentication and device registration
 
-**Token authentication**: immediately after the unauthenticated WebSocket opens, the server sends:
+**Username/password authentication**: immediately after the unauthenticated WebSocket opens, the server sends:
 
 ```json
-{ "v": 1, "type": "auth_required", "method": "token" }
+{ "v": 1, "type": "auth_required", "method": "basic" }
 ```
 
-The user enters the server-issued API token, and the app sends `authenticate` on the same WSS. With `method: "basic"`, username and password are sent over that WSS instead; the password is used only for this exchange and is never saved.
+The user enters a username and password, and the app sends `authenticate` on the same WSS. The password is used only for this exchange and is never saved; the success response contains no user-level token.
 
 Registration reuses the current WSS connection:
 
@@ -740,13 +793,14 @@ Example success response:
   "request_id": "req-register-1",
   "device_id": "dev_x7f3a9",
   "ws_token": "wst_4b8c...",
+  "ws_token_expires_at": "2026-12-28T18:00:00+08:00",
   "user": { "username": "alice", "display_name": "Alice" }
 }
 ```
 
-The `user` object is optional. Errors use `error.code`, a redacted `message`, and `retryable`, not business REST status codes. A server should persist the device-user relationship and issue unguessable, revocable WebSocket tokens.
+The `user` object is optional. Errors use `error.code`, a redacted `message`, and `retryable`, not business REST status codes. A server should persist the device-user relationship and issue unguessable, expiring, rotatable, revocable WebSocket tokens. Only a basic-authenticated connection may register. Reauthentication may include the previous `device_id` as a restoration hint, but the server must never issue a token from that ID alone.
 
-When both peers advertise `api_token_rotation` in `hello.capabilities`, the server can send `api_token_rotated` before the old token expires. The app validates and saves the new token before returning `api_token_rotation_ack`, then uses the latest token for future authentication. The current WSS and `ws_token` remain unchanged. The old token stays valid only for the server-specified grace period. Legacy peers retain the original reauthentication flow. See [Client-Server Protocol v1](protocol-v1.en.md) for the complete fields.
+Before the old `ws_token` expires, the server sends `ws_token_rotated`. The app validates the token, rotation ID, and future expiration, saves them, then returns `ws_token_rotation_ack`. The old token remains valid only for the specified grace period. If ACK is lost or rotation is unfinished after reconnecting, the server resends the same rotation. See [Client-Server Protocol v1](protocol-v1.en.md) for the complete fields.
 
 #### 4. Open the live channel and push notifications
 
@@ -759,7 +813,7 @@ wss://alert.example.com/api/v1/ws?token=wst_4b8c...
 After validating the token, the server must send `hello` first:
 
 ```json
-{ "v": 1, "type": "hello", "server_time": "2026-08-01T12:00:00+08:00", "missed_events": 0, "capabilities": ["notification_feedback", "backfill_state", "expiration", "api_token_rotation"] }
+{ "v": 1, "type": "hello", "server_time": "2026-08-01T12:00:00+08:00", "missed_events": 0, "capabilities": ["notification_feedback", "backfill_state", "expiration"] }
 ```
 
 The client answers with its own `hello` and `capabilities`. Only extensions supported by both sides are enabled; omission means a legacy peer with no extension support. The server then sends `{ "v": 1, "type": "ping", "ts": 1700000000 }` every 25 seconds; the client returns `pong` with the same `ts`. The server may disconnect after two unanswered heartbeats.
@@ -779,6 +833,12 @@ When an alert occurs, send it to that user's online devices:
     "severity": "Info",
     "timestamp": "2026-08-01T12:00:00+08:00",
     "url": "https://ci.example.com/build/42",
+    "project": {
+      "name": "deepNotifier",
+      "source_id": "najiejune/deepNotifier"
+    },
+    "handling_prompt": "Inspect build #42 and address any issues you find.",
+    "handling_state": null,
     "raw_payload": null
   }
 }
@@ -790,11 +850,11 @@ When the user explicitly opens or dismisses a notification, a server advertising
 
 #### 5. Server demos in multiple languages
 
-The repository includes **Rust, Go, Node.js, Python, Java, C#, C++, and C** versions. Each demonstrates WSS authentication discovery, token/basic authentication, device registration, current-connection binding, and `/push` broadcasting. Token authentication is the default; set `DEMO_AUTH_METHOD=basic` to advertise username/password authentication instead. The Rust demo listens on `3930` by default; set `DEMO_PORT` to run multiple local demos with different authentication methods.
+The repository includes **Rust, Go, Node.js, Python, Java, C#, C++, and C** versions. Each demonstrates WSS Basic authentication discovery, username/password authentication, device registration, current-connection binding, and `/push` broadcasting. The Rust demo listens on `3930` by default; set `DEMO_PORT` to change it.
 
 On desktop, open **Settings → Subscriptions → Remote WebSocket Subscription → Server Implementation Examples** to switch languages and copy the complete source (this entry is not available on mobile).
 
-> **Demo limitations**: examples listen on `0.0.0.0:3930` by default and accept any non-empty API token/basic credentials. Registration generates a random device ID and `ws_token`; subsequent reconnections validate an issued `ws_token`. Notifications are broadcast to every registered connection for simple local integration. The Rust demo also provides in-memory catch-up, capability negotiation, interaction feedback, expiry, and periodic API token rotation (every 300 seconds by default; configure `DEMO_API_TOKEN_ROTATE_SECS`, or set it to `0` to disable rotation); other language demos retain the basic push flow. None implements real user verification, device/event persistence, FCM/APNs or TLS. Do not expose them unchanged to the public internet. `/push` is only a test entry point; production delivery should be called internally by your authenticated business service.
+> **Demo limitations**: examples listen on `0.0.0.0:3930` by default and accept any non-empty username/password. Registration generates a random device ID, expiring `ws_token`, and expiration timestamp; subsequent reconnections validate both the token and its expiry. Notifications are broadcast to every registered connection for simple local integration. The Rust demo also provides in-memory catch-up, capability negotiation, interaction feedback, periodic `ws_token` rotation (every 300 seconds by default; configure `DEMO_WS_TOKEN_ROTATE_SECS`, or set it to `0` to disable rotation), ACK resend, and revocation endpoints. Configure token TTL and old-token grace with `DEMO_WS_TOKEN_TTL_SECS` and `DEMO_WS_TOKEN_OLD_GRACE_SECS`. Other language demos retain the basic push flow. None implements real user verification, device/event persistence, FCM/APNs or TLS. Do not expose them unchanged to the public internet. `/push` is only a test entry point; production delivery should be called internally by your authenticated business service.
 
 #### 6. Local integration and push test
 
@@ -826,7 +886,7 @@ Then in deepNotifier:
 1. Add `https://<computerIP>:3930` as the server URL. The initial certificate failure is expected and the configuration remains available.
 2. Enter the computer IP in the independent **Self-Signed Certificate Tool**, generate a bundle, and download all three files. The tool does not configure any server automatically.
 3. Place the downloaded server certificate and private key at the Nginx paths above and reload Nginx. Return to the server card, click **Import Certificate** or **Replace Certificate**, and select the downloaded `deepnotifier-ca.pem`.
-4. Click **Reauthenticate**. Enter any non-empty token, or any non-empty username and password in basic mode.
+4. Click **Reauthenticate** and enter any non-empty username and password.
 5. Confirm that the state becomes **Online** and the page shows a generated `dev_...` device ID, plus `demo-user` and `Demo User`.
 6. Call the demo `/push` endpoint:
 
@@ -844,8 +904,8 @@ When `hello.missed_events` is greater than zero, the app sends `catch_up` on the
 
 Before production deployment, at minimum:
 
-- Use HTTPS/WSS and validate API tokens, Basic credentials, and every WebSocket device token. Never trust a user identity supplied by the client.
-- Generate tokens with a secure random source, store hashes, and support expiry, revocation and device unregistration. When supporting `api_token_rotation`, issue replacements before expiry, wait for the client to confirm persistence, and revoke old tokens after the grace period. Never log passwords or tokens.
+- Use HTTPS/WSS and validate Basic credentials and every WebSocket device token. Never trust a user identity supplied by the client.
+- Generate tokens with a secure random source, store hashes, and support expiry, revocation and device unregistration. Issue replacements before `ws_token` expiry, wait for the client to confirm persistence, resend unfinished rotations, and revoke old tokens after the grace period. Never log passwords or tokens.
 - Persist connections and offline events per user/device; implement event catch-up, unique IDs and deduplication. Use `ack` for delivery metrics and explicit open/close feedback to stop duplicate reminders.
 - Implement 25-second heartbeats and timeout cleanup. Configure WebSocket Upgrade and read timeouts on proxies such as Nginx.
 - Limit request/message sizes, and protect `/push` or internal delivery with authentication, authorization and rate limiting.
@@ -922,4 +982,4 @@ A: Not with the standard mobile build at present. The current app receives over 
 
 ### Q: The connection status stays "Offline"?
 
-A: Check in order: 1) the URL uses `https://` or `wss://` and the API token is correct; 2) the phone and server can reach each other (same LAN, firewall allows it); 3) the certificate is deployed on the server or reverse proxy, its SAN contains the current hostname/IP, and the client trusts the corresponding root CA. Every build rejects cleartext HTTP/WS.
+A: Check in order: 1) the URL uses `https://` or `wss://` and the username/password is correct; 2) the phone and server can reach each other (same LAN, firewall allows it); 3) the certificate is deployed on the server or reverse proxy, its SAN contains the current hostname/IP, and the client trusts the corresponding root CA. Every build rejects cleartext HTTP/WS.

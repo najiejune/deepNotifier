@@ -1,5 +1,6 @@
 use crate::notifier::dispatcher::{NotificationEvent, NotificationSource, Severity};
 use chrono::Local;
+use dn_core::NotificationProject;
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -201,6 +202,13 @@ pub fn parse_bitbucket_event(event_key: &str, payload: &Value) -> Option<Notific
         pid: None,
         todo: None,
         expires_at: None,
+        project: Some(NotificationProject {
+            name: repo.rsplit('/').next().map(String::from),
+            source_id: Some(repo.to_string()),
+            path: None,
+        }),
+        handling_prompt: None,
+        handling_state: None,
         device_state: None,
         styles: None,
     })

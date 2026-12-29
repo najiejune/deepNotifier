@@ -42,10 +42,7 @@ public class Main implements WebSocketConfigurer {
 class DemoSocket extends TextWebSocketHandler {
     private final Set<WebSocketSession> sessions = new CopyOnWriteArraySet<>();
     private final Map<String, String> devices = new HashMap<>();
-
-    private String authMethod() {
-        return "basic".equals(System.getenv("DEMO_AUTH_METHOD")) ? "basic" : "token";
-    }
+    private final Map<String, Instant> deviceExpiries = new HashMap<>();
 
     private void send(WebSocketSession session, Map<String, Object> message) throws Exception {
         if (session.isOpen()) session.sendMessage(new TextMessage(Main.JSON.writeValueAsString(message)));
@@ -76,14 +73,14 @@ class DemoSocket extends TextWebSocketHandler {
             .filter(part -> part.startsWith("token=")).map(part -> part.substring(6)).findFirst().orElse("");
         if (!token.isEmpty()) {
             String deviceId = devices.get(token);
-            if (deviceId == null) {
+            if (deviceId == null || !deviceExpiries.get(token).isAfter(Instant.now())) {
                 error(session, null, "unauthorized", "invalid ws_token"); session.close(); return;
             }
             session.getAttributes().put("device_id", deviceId);
             sessions.add(session);
             send(session, hello());
         } else {
-            send(session, Map.of("v", 1, "type", "auth_required", "method", authMethod()));
+            send(session, Map.of("v", 1, "type", "auth_required", "method", "basic"));
         }
     }
 
@@ -92,15 +89,12 @@ class DemoSocket extends TextWebSocketHandler {
         String type = (String) input.get("type");
         String requestId = (String) input.get("request_id");
         if (type.equals("authenticate")) {
-            boolean valid = (input.get("method").equals("token") && input.get("api_token") != null);
-            valid = valid || (input.get("method").equals("basic") && input.get("username") != null && input.get("password") != null);
-            if (!input.get("method").equals(authMethod()) || !valid) {
+            boolean valid = input.get("method").equals("basic") && input.get("username") != null && input.get("password") != null;
+            if (!valid) {
                 error(session, requestId, "unauthorized", "invalid credentials"); return;
             }
             session.getAttributes().put("authenticated", true);
-            Map<String, Object> result = message("authenticated", requestId);
-            if (input.get("method").equals("basic")) result.put("api_token", "demo-api-token");
-            send(session, result); return;
+            send(session, message("authenticated", requestId)); return;
         }
         if (type.equals("register_device")) {
             if (!Boolean.TRUE.equals(session.getAttributes().get("authenticated"))) {
@@ -108,11 +102,14 @@ class DemoSocket extends TextWebSocketHandler {
             }
             String deviceId = "dev_" + UUID.randomUUID();
             String wsToken = "wst_" + UUID.randomUUID();
+            Instant expiresAt = Instant.now().plusSeconds(3600);
             devices.put(wsToken, deviceId);
+            deviceExpiries.put(wsToken, expiresAt);
             session.getAttributes().put("device_id", deviceId);
             sessions.add(session);
             Map<String, Object> result = message("device_registered", requestId);
             result.put("device_id", deviceId); result.put("ws_token", wsToken);
+            result.put("ws_token_expires_at", expiresAt.toString());
             result.put("user", Map.of("username", "demo-user", "display_name", "Demo User"));
             send(session, result); send(session, hello()); return;
         }

@@ -14,6 +14,8 @@ mod history;
 #[cfg(desktop)]
 mod hook;
 mod mobile;
+#[cfg(desktop)]
+mod notification_handling;
 pub mod notifier;
 mod poller;
 mod state;
@@ -225,7 +227,7 @@ fn setup_notification_windows(app: &tauri::AppHandle) {
     // monitor bottom-right). Same lifecycle rules as the marquee
     // windows: never hidden, parked off-screen so WebView2 never
     // suspends the page. Unlike the marquee it must receive clicks
-    // (card body switches to detail mode, × dismisses), so
+    // (card body opens an independent detail window, × dismisses), so
     // ignore_cursor_events stays OFF; focusable(false) keeps it from
     // stealing focus when clicked.
     match tauri::WebviewWindowBuilder::new(
@@ -263,6 +265,7 @@ fn setup_notification_windows(app: &tauri::AppHandle) {
         }
     }
 
+    notifier::toast::prepare_notification_detail_window(app);
     tracing::info!(
         "Notification windows initialized: {:?}",
         app.webview_windows().keys().collect::<Vec<_>>()
@@ -534,6 +537,11 @@ pub fn run() {
                     commands::notification_cmds::focus_pending_pid,
                     commands::notification_cmds::debug_focus_pid,
                     commands::notification_cmds::debug_get_pending_pid,
+                    notification_handling::notification_handling_options,
+                    notification_handling::notification_terminals,
+                    notification_handling::notification_cli_project_candidates,
+                    notification_handling::open_notification_cli,
+                    notification_handling::clear_notification_project_mapping,
                     commands::timer_cmds::stop_timer,
                     commands::timer_cmds::pause_timer,
                     commands::timer_cmds::resume_timer,

@@ -210,7 +210,7 @@ Agent 名称始终显示。两个开关都关闭时，标题只显示 Agent 名�
 
 Agent 执行命令前会停下来等你批准（审批）。开启「审批超时提醒」并设置时长（秒）：审批等待超过此时长未处理时，deepNotifier 会提醒你。
 
-> 点击弹窗卡片正文会打开独立的通知详情窗口，显示完整内容，不会带出 deepNotifier 主界面；点击 ✕ 仅关闭卡片。来源进程聚焦目前停用。
+> 点击弹窗卡片正文会打开独立的通知详情窗口，显示完整内容，不会带出 deepNotifier 主界面；其他未处理卡片继续留在右下角。点击 ✕ 仅关闭卡片。来源进程聚焦目前停用。
 
 ---
 
@@ -262,6 +262,42 @@ Agent 执行命令前会停下来等你批准（审批）。开启「审批超�
 | 严重（Critical） | 0 秒 |
 
 > 时长设为 0 表示不自动关闭，只能手动点击 ✕ 关闭。
+
+---
+
+## 通知处理（桌面端）
+
+通知处理可以在项目目录中打开一个新的 CLI 会话，帮助你继续处理通知对应的问题。只有命中已启用处理规则的通知才显示处理入口。命中后，你在通知详情中点击「打开 CLI」才会启动新会话，收到通知或命中规则都不会自动启动。它不会定位或恢复产生通知的原会话，也不会自动预填、复制或发送提示词。
+
+首次启动、重置配置，或已有空规则配置首次升级时，默认包含一条 `deepReview` 规则：仅匹配 `tag = deepReview`，CLI 留空，由用户在处理对话框中每次选择。已有自定义规则时保持原配置；默认规则的迁移只执行一次。旧版本内置规则中的 `deepReivew` 拼写会在升级时自动修正。
+
+### 从通知详情打开 CLI
+
+1. 进入 **设置 → 通知处理**，启用功能，并可选设置默认 CLI 和默认终端。
+2. 打开命中规则的通知详情，点击「打开CLI处理」，在弹出的对话框中选择 CLI。选择列表只显示当前已安装且受支持的 CLI。
+3. 在同一对话框中填写项目名和本地项目目录，或点击「浏览目录」选择。通知自带有效目录或存在已保存映射时会自动填入；Claude Code 和 Codex 还可从各自历史记录中选择候选目录。
+4. 检查并按需编辑处理提示词，点击「复制提示词」，再点击「打开 CLI」。在新会话中自行粘贴、检查并发送提示词。
+5. 如需复用本次选择，点击「保存为规则」。本次打开本身不会修改已有规则。
+
+操作系统接受启动请求后，通知显示「上次已发起打开 CLI」，并记录请求时间、CLI 和项目目录。这只是历史记录，不表示 CLI 仍在运行，也不影响再次点击「重新打开 CLI」。进程创建失败会直接显示错误；启动参数、启动器退出码和可获取的标准输出、错误输出会写入日志，外部终端内的实际 CLI 输出可能无法获取。
+
+### 处理规则
+
+规则按列表从上到下匹配，使用第一个启用且全部条件命中的规则。未命中任何启用规则时，通知卡片和详情都不显示处理入口，后端也会拒绝打开 CLI：
+
+- **来源**：支持 `github`、`gitlab`、`bitbucket`、`custom`、`poll`、`hook`、`timer`、`pomodoro`、`system`；也可用 `poll:<端点名称>` 或 `hook:<CLI ID>` 精确匹配。`hook` 和 `poll` 分别匹配该来源类别下的全部通知。
+- **项目**：匹配通知的 `project.source_id` 或 `project.name`。
+- **事件类型**：匹配 `event_type`。
+- **Tag**：多个值中命中任意一个即可；`tag` 和 `tags` 都参与匹配。
+- 不同条件之间为 AND，留空的条件匹配任意值；文本比较忽略大小写。规则可以指定一个已安装的 CLI，也可以留空由用户每次选择；默认 CLI 同样必须已安装。
+
+提示词按以下优先级生成：通知自带的 `handling_prompt` → 命中规则的提示词模板 → 根据通知内容生成的默认提示词。模板支持 `{{title}}`、`{{body}}`、`{{project}}`、`{{source}}`、`{{event_type}}`、`{{tags}}` 变量。
+
+### 项目映射
+
+- 每次成功发起 CLI 打开请求后，该通知项目的目录选择会保存为「上一次使用」映射，下次自动填入；映射可在 **设置 → 通知处理 → 项目映射** 中单独清除。
+- CLI 历史目录只是候选，需要用户在通知详情中明确选择。
+- CLI 通过受支持的程序白名单和独立参数启动，项目路径不会拼接成用户提供的任意命令。
 
 ---
 
@@ -445,9 +481,12 @@ Webhook 和轮询支持以下单条格式：
 | `pid` | number 或 null | 否 | 不展示；保留来源进程信息 |
 | `todo` | object 或 null | 否 | 用于待办任务接入和更新，不作为通用详情字段展示 |
 | `expires_at` | string（RFC 3339）或 null | 否 | 控制过期后是否继续提醒，不直接展示 |
+| `project` | object 或 null | 否 | 提供处理规则匹配和项目目录解析所需的项目身份与路径 |
+| `handling_prompt` | string 或 null | 否 | 在通知处理区域显示可编辑、可复制的提示词，优先于规则模板 |
+| `handling_state` | object 或 null | 否 | 记录上次发起 CLI 打开请求的时间、CLI ID 和项目目录；不表示 CLI 仍在运行或问题已解决 |
 | `device_state` | object 或 null | 否 | 控制弹窗状态、已查看状态和重复提醒抑制 |
 
-`todo` 可包含 `id`、`text`、`due_date`、`completed`。`device_state` 可包含 `opened_at`、`closed_at`、`popup_shown`，其中 `popup_shown` 控制是否显示“弹窗未点击”，`opened_at` 使其变为“已查看”。
+`todo` 可包含 `id`、`text`、`due_date`、`completed`。`project` 可包含可选的 `name`、`source_id`、`path`；`source_id` 优先作为规则匹配和目录映射的项目标识，`name` 作为后备，`path` 在打开 CLI 时必须是存在的本地绝对目录。`handling_state` 包含 `opened_at`（RFC 3339）、`cli_id`、`project_path`，由客户端在操作系统接受启动请求后维护，通知源通常省略。`device_state` 可包含 `opened_at`、`closed_at`、`popup_shown`，其中 `popup_shown` 控制是否显示“弹窗未点击”，`opened_at` 使其变为“已查看”。
 
 ### 2. 通知详情展示规则
 
@@ -528,7 +567,13 @@ Webhook 和轮询支持以下单条格式：
   "tags": ["automation", "production"],
   "description": "外部 Agent Hook 规则已成功触发，执行自动化任务分析与节点状态流转。",
   "body": "任务执行详情：\n- 触发源：外部 Agent Hook 触发器（#HK-0824）\n- 状态流转：任务触发 → 节点分析 → 状态更新 → 完成反馈\n- 结果状态：已完成（Success）\n\n执行日志：\n[10:42:00] 接收到外部 Agent Hook 回调信号\n[10:42:05] 开始自动化任务分析与节点匹配\n[10:42:12] 更新节点状态为 Success，任务流转完成",
-  "url": "https://example.com/tasks/HK-0824"
+  "url": "https://example.com/tasks/HK-0824",
+  "project": {
+    "name": "deepNotifier",
+    "source_id": "najiejune/deepNotifier",
+    "path": "/home/alice/projects/deepNotifier"
+  },
+  "handling_prompt": "请检查任务 HK-0824 的执行结果，确认是否还有需要处理的问题。"
 }
 ```
 
@@ -567,7 +612,11 @@ curl -X POST http://127.0.0.1:3927/webhook/custom \
     "tag": "Agent Hook",
     "description": "所有执行节点已同步更新。",
     "body": "结果状态：Success",
-    "url": "https://example.com/tasks/HK-0824"
+    "url": "https://example.com/tasks/HK-0824",
+    "project_name": "deepNotifier",
+    "source_project_id": "najiejune/deepNotifier",
+    "cwd": "/home/alice/projects/deepNotifier",
+    "handling_prompt": "请验证自动化任务的执行结果。"
   }'
 ```
 
@@ -579,6 +628,8 @@ curl -X POST http://127.0.0.1:3927/webhook/custom \
 - `link` 可作为 `url` 的输入别名。
 
 新实现应使用标准字段 `type` 和 `url`，不要依赖别名。
+
+自定义 Webhook 的通知处理字段支持两种写法：直接使用嵌套的 `project.name`、`project.source_id`、`project.path` 和 `handling_prompt`，或使用顶层 `project_name`、`source_project_id`、`cwd` 和 `handling_prompt`。字符串形式的 `project` 也可作为项目名，`handling.prompt` 可作为提示词。WSS 使用标准的嵌套 `project` 对象和顶层 `handling_prompt`。
 
 ### 5. WSS 与系统推送
 
@@ -600,6 +651,8 @@ WSS 的 `notification.event` 使用同一组字段，外层消息格式继续遵
 - `timestamp`：显示通知时间。
 - `id`：WSS、补拉和推送去重。
 - `expires_at`、`device_state`：控制提醒和回执行为。
+- `project`、`handling_prompt`：为桌面端通知处理提供项目身份、目录和提示词。
+- `handling_state`：保存本地 CLI 打开状态，不属于通知已解决状态。
 
 客户端按字段是否存在进行降级展示，不显示无意义的空标签或空链接按钮。旧通知没有新增字段时会自动按缺省值处理，无需迁移历史数据。
 
@@ -622,7 +675,7 @@ deepNotifier 提供 Android / iOS 客户端，定位为「随身接收器」，�
 
 在 Android 的 **设置 → 通知提醒** 中可开启语音播报、选择引擎并试听。系统 TTS 使用设备已安装的语音引擎和语音数据。选择 Kokoro 时若尚未安装离线包，会先弹出确认窗口，只有确认后才下载约 132 MB 的安装包；安装状态、下载进度和错误均显示在同一页面。两种引擎都遵循应用音量和勿扰状态，远程 WebSocket 告警与本地事件使用相同的播报链路。
 
-移动端使用底部导航和精简的二级设置页。以下桌面功能不在移动端提供：本机 Webhook/待办监听服务、通知/待办轮询、番茄钟、应用内定时勿扰、滚动字幕、弹窗卡片、Agent Hook 管理和声音自定义。桌面端产生的 Agent 告警仍可通过远程服务端转发到手机。若配置从桌面迁移而来，移动端启动时会忽略其中已启用的本地监听和轮询项。
+移动端使用底部导航和精简的二级设置页。以下桌面功能不在移动端提供：本机 Webhook/待办监听服务、通知/待办轮询、通知处理、番茄钟、应用内定时勿扰、滚动字幕、弹窗卡片、Agent Hook 管理和声音自定义。桌面端产生的 Agent 告警仍可通过远程服务端转发到手机。若配置从桌面迁移而来，移动端启动时会忽略其中已启用的本地监听和轮询项。
 
 ### 工作原理
 
@@ -650,9 +703,9 @@ deepNotifier 提供 Android / iOS 客户端，定位为「随身接收器」，�
 
 1. 在顶部填写 **服务器地址**：例如 `wss://alert.example.com` 或 `wss://192.168.1.10:3930`。所有环境都必须使用 TLS，明文 HTTP/WS 会被拒绝。
 2. 地址填写服务根地址即可，**不要追加** `/api/v1/ws`。输入 `https://` 时会统一转换为 `wss://`，末尾 `/` 可有可无。
-3. 点击「添加服务端」。App 先连接 `/api/v1/ws`（不带 token），等待服务端发送 `auth_required`，再按该服务端指定的 `token` 或 `basic` 方式弹出认证窗口。
-4. 认证和设备注册在同一条 WSS 上完成。App 保存 `device_id` 和 `ws_token`，服务端直接绑定当前连接，无需再次重连。每个服务端卡片分别显示连接状态、设备 ID、用户名、显示名称和错误信息。
-5. 重复上述步骤即可添加多个服务端。各服务端的地址、认证方式、API Token、设备凭证、断线重连和补拉水位完全独立，连接或断开一个服务端不会影响其他服务端。
+3. 点击「添加服务端」。App 先连接 `/api/v1/ws`（不带 token），等待服务端发送 `auth_required`，再按 `basic` 方式弹出账号密码认证窗口。旧版 `token` 认证不属于当前协议流程。
+4. 认证和设备注册在同一条 WSS 上完成。App 保存 `device_id`、`ws_token` 和 `ws_token_expires_at`，服务端直接绑定当前连接，无需再次重连。每个服务端卡片分别显示连接状态、设备 ID、用户名、显示名称和错误信息。
+5. 重复上述步骤即可添加多个服务端。各服务端的地址、设备凭证、断线重连和补拉水位完全独立，连接或断开一个服务端不会影响其他服务端。
 6. 开启「自动连接」后，App 启动时会重连所有已注册服务端；移动端回到前台时也会重连。可单独连接、断开、重新认证或移除某个服务端，移除时会尝试注销对应设备并删除本地凭证。
 7. 点击「编辑地址」可直接修改服务端 URL。保存后会断开旧连接、清除原设备认证信息，并由新地址重新下发认证方式；自定义 CA 默认保留。若新地址使用不同证书，点击「替换证书」选择新的 PEM 根 CA，验证成功后才会覆盖旧证书。
 
@@ -686,7 +739,7 @@ $caBase64 = [Convert]::ToBase64String([IO.File]::ReadAllBytes("C:\certs\deepnoti
 
 生成结果仅保存在当前页面内存中，应用重启后清空；三个文件需分别点击下载并自行保管，下载时不会覆盖已有文件。已下载文件不会因应用重启而删除。根 CA 和服务端证书有效期可分别设置为 1–36500 天（默认分别为 3650 天和 825 天），且服务端证书有效期不能超过根 CA；私钥不会写入 deepNotifier 配置。部署服务端证书和私钥后，在对应服务端卡片导入根 CA，再点击「重新认证」；已注册服务端则重新连接。自定义 CA 在系统根证书基础上追加，仅用于 deepNotifier 的认证、设备注册、历史补拉和 WebSocket 长连接，不修改操作系统证书库，也不会关闭证书或域名校验。使用已有证书时，请确认地址中的域名/IP 已包含在服务端证书的 SAN 中。
 
-凭证失效时无需都手动处理：WebSocket 握手返回 401/403 或收到带 `reason` 的 `auth_required` 后，App 会先通过 WSS 使用现有 API Token 重新认证并注册设备，静默换新 `ws_token`。只有认证或补拉返回 `unauthorized`、说明 API Token 失效时，才会跳转到本页面并弹出认证窗口。平台明确发送 `device_revoked` 或 `credentials_revoked` 时会停止自动重连，不会自动重新注册。普通网络错误不会触发认证弹窗。
+WebSocket 握手返回 401/403、收到带 `reason` 的 `auth_required`、业务返回 `unauthorized`，或平台发送 `device_revoked` / `credentials_revoked` 时，App 会清除本地设备凭据并停止自动重连。点击「重新认证」后输入账号和密码，服务端验证通过才能注册新设备或恢复原设备；App 不会使用旧 Token 静默注册，也不会自动创建新设备。普通网络错误不会触发认证弹窗。旧配置缺少 `ws_token_expires_at`，或本地到期字段非法、已经过期时，App 仍会先连接平台验证，不会在本地直接判定失效。新服务端接受旧 Token 后会立即轮换为限时 Token；旧服务端不支持轮换时，已有设备仍可按旧流程连接。
 
 > deepNotifier 与服务端入口之间始终必须使用 HTTPS/WSS。业务后端可以只监听本机 HTTP，但必须由 Nginx 等反向代理加载上述服务端证书和私钥，对外提供 TLS，并正确转发 WebSocket Upgrade。桌面端和手机使用相同限制。
 
@@ -694,9 +747,9 @@ $caBase64 = [Convert]::ToBase64String([IO.File]::ReadAllBytes("C:\certs\deepnoti
 
 | 消息 | 必需性 | 用途 |
 |------|--------|------|
-| `auth_required` / `authenticate` | 必需 | 通过 WSS 下发并完成 Token 或账密认证 |
-| `register_device` / `device_registered` | 必需 | 在同一 WSS 上注册设备、签发 `ws_token` 并绑定当前连接 |
-| `api_token_rotated` / `api_token_rotation_ack` | 建议支持 | 定期替换用户级 `api_token`；客户端持久化后确认，当前连接和 `ws_token` 不变 |
+| `auth_required` / `authenticate` | 必需 | 通过 WSS 下发并完成账密认证 |
+| `register_device` / `device_registered` | 必需 | 在账密已认证的同一 WSS 上注册或恢复设备，签发限时 `ws_token` 并绑定当前连接 |
+| `ws_token_rotated` / `ws_token_rotation_ack` | 生产环境必需 | 轮换设备会话 Token；客户端成功持久化后确认，旧 Token 仅在宽限期内有效 |
 | `catch_up` / `events` | 生产环境必需 | 断线补拉，按时间升序返回最多 200 条事件，并可携带本设备处理状态 |
 | `unregister_device` / `operation_succeeded` | 建议 | 客户端主动注销设备 |
 | `update_push_token` / `operation_succeeded` | 原生推送时需要 | 更新 FCM 或国内厂商 Token，并携带 `push_provider` |
@@ -705,17 +758,17 @@ $caBase64 = [Convert]::ToBase64String([IO.File]::ReadAllBytes("C:\certs\deepnoti
 | `GET /healthz` | 仅部署入口 | 可选的健康检查，不属于 WSS 业务消息 |
 | `POST /push` | 仅 Demo | 模拟业务系统投递通知，不属于正式客户端协议 |
 
-所有 WSS 协议 JSON 都带数值字段 `"v": 1`；事件时间等字段使用带时区的 RFC 3339 格式，心跳 `ts` 使用 Unix 秒时间戳。请求使用 `request_id` 关联响应，错误统一使用 `error.code` 和 `retryable`。API Token 是用户级凭据，`ws_token` 是设备级凭据，两者不要混用。
+所有 WSS 协议 JSON 都带数值字段 `"v": 1`；事件时间等字段使用带时区的 RFC 3339 格式，心跳 `ts` 使用 Unix 秒时间戳。请求使用 `request_id` 关联响应，错误统一使用 `error.code` 和 `retryable`。`ws_token` 是唯一的设备会话凭据，必须支持到期、轮换和吊销；账密仅用于注册和失效后的重新认证。
 
 #### 3. 首次认证与设备注册
 
-**Token 认证**：未认证 WebSocket 建立后，服务端先发送：
+**账密认证**：未认证 WebSocket 建立后，服务端先发送：
 
 ```json
-{ "v": 1, "type": "auth_required", "method": "token" }
+{ "v": 1, "type": "auth_required", "method": "basic" }
 ```
 
-用户在弹窗中输入服务端签发的 API Token，App 在同一 WSS 上发送 `authenticate`。账密模式则由服务端下发 `method: "basic"`，App 在同一条 WSS 上发送账号和密码；密码只用于此次认证，不会保存。
+用户在弹窗中输入账号和密码，App 在同一 WSS 上发送 `authenticate`。密码只用于此次认证，不会保存；认证成功响应不返回用户级 Token。
 
 注册同样在当前 WSS 上完成：
 
@@ -740,13 +793,14 @@ $caBase64 = [Convert]::ToBase64String([IO.File]::ReadAllBytes("C:\certs\deepnoti
   "request_id": "req-register-1",
   "device_id": "dev_x7f3a9",
   "ws_token": "wst_4b8c...",
+  "ws_token_expires_at": "2026-12-28T18:00:00+08:00",
   "user": { "username": "alice", "display_name": "Alice" }
 }
 ```
 
-`user` 可省略；提供后 App 会展示其中的 `username` 和 `display_name`。错误通过 `error.code`、脱敏的 `message` 和 `retryable` 返回，不再使用业务 REST 状态码。服务端应持久化设备与用户的关系，并保证 `ws_token` 难以猜测、可撤销。
+`user` 可省略；提供后 App 会展示其中的 `username` 和 `display_name`。错误通过 `error.code`、脱敏的 `message` 和 `retryable` 返回，不再使用业务 REST 状态码。服务端应持久化设备与用户的关系，并保证 `ws_token` 难以猜测、可过期、可轮换、可撤销。只有完成账密认证的连接可以注册；重新认证可携带原 `device_id` 请求恢复，但服务端不能只凭该 ID 签发 Token。
 
-如果双方在 `hello.capabilities` 中都声明 `api_token_rotation`，服务端可在旧 Token 到期前发送 `api_token_rotated`。App 校验并保存新 Token 后返回 `api_token_rotation_ack`，后续认证使用最新 Token；当前 WSS 和 `ws_token` 不受影响。旧 Token 只在服务端指定的宽限期内继续有效。不支持该能力的旧端仍按原流程重新认证。完整字段见 [客户端—服务端协议 v1](protocol-v1.md)。
+服务端在旧 `ws_token` 到期前发送 `ws_token_rotated`。App 校验 Token、轮换 ID 和未来到期时间，成功保存后返回 `ws_token_rotation_ack`。旧 Token 只在服务端指定的宽限期内继续有效。ACK 丢失或未完成轮换时重连，服务端必须重发同一轮换消息。完整字段见 [客户端—服务端协议 v1](protocol-v1.md)。
 
 #### 4. 建立长连接并推送通知
 
@@ -759,7 +813,7 @@ wss://alert.example.com/api/v1/ws?token=wst_4b8c...
 服务端验证 token 后必须先发送 `hello`：
 
 ```json
-{ "v": 1, "type": "hello", "server_time": "2026-08-01T12:00:00+08:00", "missed_events": 0, "capabilities": ["notification_feedback", "backfill_state", "expiration", "api_token_rotation"] }
+{ "v": 1, "type": "hello", "server_time": "2026-08-01T12:00:00+08:00", "missed_events": 0, "capabilities": ["notification_feedback", "backfill_state", "expiration"] }
 ```
 
 客户端会回应带自身 `capabilities` 的 `hello`。双方只使用共同支持的能力；省略该字段表示旧端不支持扩展。之后服务端每 25 秒发送一次 `{ "v": 1, "type": "ping", "ts": 1700000000 }`，客户端以相同 `ts` 返回 `pong`；连续两次未回应时可断开连接。
@@ -779,6 +833,12 @@ wss://alert.example.com/api/v1/ws?token=wst_4b8c...
     "severity": "Info",
     "timestamp": "2026-08-01T12:00:00+08:00",
     "url": "https://ci.example.com/build/42",
+    "project": {
+      "name": "deepNotifier",
+      "source_id": "najiejune/deepNotifier"
+    },
+    "handling_prompt": "请检查构建 #42 并处理发现的问题。",
+    "handling_state": null,
     "raw_payload": null
   }
 }
@@ -790,11 +850,11 @@ wss://alert.example.com/api/v1/ws?token=wst_4b8c...
 
 #### 5. 多语言服务端 Demo
 
-仓库提供 **Rust、Go、Node.js、Python、Java、C#、C++、C** 八种版本。它们都包含认证方式下发、Token/账密入口、设备注册、WebSocket 连接和 `/push` 广播。默认使用 Token 认证；设置环境变量 `DEMO_AUTH_METHOD=basic` 后改为账密认证。Rust Demo 默认监听 `3930`，可通过 `DEMO_PORT` 修改端口，便于同时启动两个使用不同认证方式的本地服务端。
+仓库提供 **Rust、Go、Node.js、Python、Java、C#、C++、C** 八种版本。它们都包含 Basic 认证方式下发、账密入口、设备注册、WebSocket 连接和 `/push` 广播。Rust Demo 默认监听 `3930`，可通过 `DEMO_PORT` 修改端口。
 
 桌面端进入 **设置 → 通知订阅 → 远程 WebSocket 订阅 → 服务端实现示例**，即可切换语言查看并复制完整代码（移动端不提供此入口）。
 
-> **Demo 边界**：示例默认监听 `0.0.0.0:3930`，接受任意非空 API Token/账密，设备注册时生成随机设备 ID 和 `ws_token`，后续重连会校验已签发的 `ws_token`。通知向所有已注册连接广播，便于快速联调。Rust Demo 额外提供内存事件补拉、能力协商、交互回执、过期时间和 API Token 定期轮换（默认每 300 秒，可用 `DEMO_API_TOKEN_ROTATE_SECS` 调整，设为 `0` 关闭）；其他语言示例保留基础推送流程。它们都不实现真实用户校验、设备持久化、事件持久化、FCM/APNs 或 TLS，不能原样暴露到公网。`/push` 也只是测试入口，生产环境应由你的业务服务在认证后调用内部投递逻辑。
+> **Demo 边界**：示例默认监听 `0.0.0.0:3930`，接受任意非空账密，设备注册时生成随机设备 ID、限时 `ws_token` 和到期时间，后续重连会校验 Token 与有效期。通知向所有已注册连接广播，便于快速联调。Rust Demo 额外提供内存事件补拉、能力协商、交互回执、过期时间、`ws_token` 定期轮换（默认每 300 秒，可用 `DEMO_WS_TOKEN_ROTATE_SECS` 调整，设为 `0` 关闭）、ACK 重发和吊销接口；Token 有效期与旧 Token 宽限期分别通过 `DEMO_WS_TOKEN_TTL_SECS`、`DEMO_WS_TOKEN_OLD_GRACE_SECS` 调整。其他语言示例保留基础推送流程。它们都不实现真实用户校验、设备持久化、事件持久化、FCM/APNs 或 TLS，不能原样暴露到公网。`/push` 也只是测试入口，生产环境应由你的业务服务在认证后调用内部投递逻辑。
 
 #### 6. 本地联调与推送测试
 
@@ -826,7 +886,7 @@ server {
 1. 服务器地址填写 `https://<电脑IP>:3930` 并添加。首次证书校验失败属于预期，配置会保留。
 2. 在同一页面的「自签名证书工具」中输入电脑 IP 并生成证书，分别下载三个文件。该工具不会自动配置任何服务端。
 3. 将下载的服务端证书和私钥放到上面的 Nginx 路径并重载 Nginx，然后返回服务端卡片，点击「导入证书」或「替换证书」，选择下载的 `deepnotifier-ca.pem`。
-4. 点击「重新认证」。Token 认证时填写任意非空 Token；账密模式填写任意非空账号和密码。
+4. 点击「重新认证」，填写任意非空账号和密码。
 5. 确认状态变为「已连接」，且页面显示随机生成的 `dev_...` 设备 ID，以及 `demo-user` 和 `Demo User`。
 6. 调用 Demo 的 `/push`：
 
@@ -844,8 +904,8 @@ curl -X POST http://127.0.0.1:3931/push \
 
 正式上线前至少完成：
 
-- 使用 HTTPS/WSS，校验 API Token、Basic 凭据和每个 WebSocket 连接的设备 token；不要信任客户端提交的用户身份。
-- 使用安全随机数生成并散列存储 token，支持过期、撤销和设备注销；支持 `api_token_rotation` 时，在到期前签发新 Token，等待客户端保存确认，并在宽限期后吊销旧 Token；不要把密码或 Token 写入日志。
+- 使用 HTTPS/WSS，校验 Basic 凭据和每个 WebSocket 连接的设备 token；不要信任客户端提交的用户身份。
+- 使用安全随机数生成并散列存储 token，支持过期、撤销和设备注销；在 `ws_token` 到期前签发新 Token，等待客户端保存确认，未完成时重发，并在宽限期后吊销旧 Token；不要把密码或 Token 写入日志。
 - 按用户/设备保存连接与离线事件，实现 `events` 补拉、唯一事件 ID 和去重；`ack` 可用于送达统计，主动打开/关闭回执可用于停止重复提醒。
 - 实现 25 秒心跳及超时清理，并检查 Nginx 等反向代理的 WebSocket Upgrade 和读取超时配置。
 - 限制请求体和消息大小，为 `/push` 或内部投递入口增加鉴权、授权与限流。
@@ -922,4 +982,4 @@ A: 当前标准移动端不能。应用运行期间通过 WebSocket 接收，回
 
 ### Q: 连接状态一直显示「离线」？
 
-A: 依次检查：1) 地址是否使用 `https://` 或 `wss://`，API Token 是否正确；2) 手机与服务器网络是否互通（同一局域网、防火墙放行）；3) 服务端或反向代理是否已部署证书，SAN 是否包含当前域名/IP，客户端是否已导入对应根 CA。所有版本都拒绝明文 HTTP/WS。
+A: 依次检查：1) 地址是否使用 `https://` 或 `wss://`，账号密码是否正确；2) 手机与服务器网络是否互通（同一局域网、防火墙放行）；3) 服务端或反向代理是否已部署证书，SAN 是否包含当前域名/IP，客户端是否已导入对应根 CA。所有版本都拒绝明文 HTTP/WS。

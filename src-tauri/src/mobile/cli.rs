@@ -271,9 +271,9 @@ pub(crate) async fn apply_request<R: Runtime>(
             endpoint.server_url = server_url;
             endpoint.tls_ca_pem = tls_ca_pem;
             endpoint.tls_ca_name = tls_ca_name;
-            endpoint.api_token.clear();
             endpoint.device_id.clear();
             endpoint.ws_token.clear();
+            endpoint.ws_token_expires_at.clear();
             endpoint.username.clear();
             endpoint.display_name.clear();
             endpoint.clone()

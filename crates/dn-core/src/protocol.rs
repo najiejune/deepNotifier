@@ -33,7 +33,6 @@ pub enum AuthRequiredReason {
 #[serde(rename_all = "lowercase")]
 pub enum ServerAuthMethod {
     #[default]
-    Token,
     Basic,
 }
 
@@ -67,12 +66,13 @@ pub enum PushProvider {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "method", rename_all = "lowercase")]
 pub enum AuthCredentials {
-    Token { api_token: String },
     Basic { username: String, password: String },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RegisterDeviceRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<String>,
     pub platform: Platform,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub push_provider: Option<PushProvider>,
@@ -94,6 +94,7 @@ pub struct UserInfo {
 pub struct RegisterDeviceResponse {
     pub device_id: String,
     pub ws_token: String,
+    pub ws_token_expires_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user: Option<UserInfo>,
 }
@@ -119,8 +120,6 @@ pub enum ServerMessage {
         #[serde(default = "default_v")]
         v: u8,
         request_id: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        api_token: Option<String>,
     },
     DeviceRegistered {
         #[serde(default = "default_v")]
@@ -172,11 +171,11 @@ pub enum ServerMessage {
         v: u8,
         event: NotificationEvent,
     },
-    ApiTokenRotated {
+    WsTokenRotated {
         #[serde(default = "default_v")]
         v: u8,
         rotation_id: String,
-        api_token: String,
+        ws_token: String,
         expires_at: String,
         old_token_grace_seconds: u64,
     },
@@ -252,7 +251,7 @@ pub enum ClientMessage {
         action: NotificationFeedbackAction,
         occurred_at: String,
     },
-    ApiTokenRotationAck {
+    WsTokenRotationAck {
         #[serde(default = "default_v")]
         v: u8,
         rotation_id: String,
