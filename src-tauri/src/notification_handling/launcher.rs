@@ -243,9 +243,9 @@ pub fn launch_cli(cli_id: &str, project_path: &Path, terminal: &str) -> Result<(
             return Err(format!("Unsupported terminal: {terminal}"));
         }
         let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
-        let terminal = resolve_binary_on_path("x-terminal-emulator", &cwd)
+        let terminal_binary = resolve_binary_on_path("x-terminal-emulator", &cwd)
             .ok_or_else(|| "x-terminal-emulator is required to open a CLI".to_string())?;
-        let mut command = Command::new(terminal);
+        let mut command = Command::new(&terminal_binary);
         command.current_dir(project_path).arg("-e").arg(&binary);
         return spawn_and_log(command, meta.name, terminal, project_path);
     }
