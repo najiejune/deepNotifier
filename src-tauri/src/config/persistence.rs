@@ -75,6 +75,14 @@ fn migrate_default_notification_handling_rule(config: &mut AppConfig) -> bool {
             rule.tags[0] = "deepReview".into();
             changed = true;
         }
+        if !rule
+            .tags
+            .iter()
+            .any(|tag| tag.eq_ignore_ascii_case("cli_handle"))
+        {
+            rule.tags.push("cli_handle".into());
+            changed = true;
+        }
     }
     changed
 }
@@ -457,11 +465,11 @@ mod notification_handling_tests {
     use crate::config::schema::{NotificationHandlingRule, NotificationProjectMapping};
 
     #[test]
-    fn default_handling_rule_matches_deepreview_and_lets_user_choose_cli() {
+    fn default_handling_rule_matches_supported_tags_and_lets_user_choose_cli() {
         let config = AppConfig::default();
         assert_eq!(config.notification_handling.rules.len(), 1);
         let rule = &config.notification_handling.rules[0];
-        assert_eq!(rule.tags, ["deepReview"]);
+        assert_eq!(rule.tags, ["deepReview", "cli_handle"]);
         assert!(rule.enabled);
         assert!(rule.cli_id.is_empty());
         assert!(rule.source.is_none());
@@ -480,7 +488,7 @@ mod notification_handling_tests {
         assert!(migrate_default_notification_handling_rule(&mut config));
         let rule = &config.notification_handling.rules[0];
         assert_eq!(rule.name, "deepReview");
-        assert_eq!(rule.tags, ["deepReview"]);
+        assert_eq!(rule.tags, ["deepReview", "cli_handle"]);
         assert_eq!(rule.cli_id, "codex");
         assert!(!migrate_default_notification_handling_rule(&mut config));
     }

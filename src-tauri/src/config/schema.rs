@@ -237,7 +237,7 @@ impl Default for NotificationHandlingConfig {
                 source: None,
                 project: None,
                 event_type: None,
-                tags: vec!["deepReview".into()],
+                tags: vec!["deepReview".into(), "cli_handle".into()],
                 cli_id: String::new(),
                 prompt_template: String::new(),
             }],

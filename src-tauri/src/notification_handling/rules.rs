@@ -316,15 +316,17 @@ mod tests {
     }
 
     #[test]
-    fn built_in_deep_review_rule_matches_notification_tag() {
-        let mut event = event(NotificationSource::Custom);
-        event.tag = Some("deepReview".into());
-        event.tags = Some(vec!["NB_RD_2/flystone-slim".into()]);
+    fn built_in_rule_matches_deep_review_and_cli_handle_tags() {
         let rules = crate::config::schema::NotificationHandlingConfig::default().rules;
-        assert_eq!(
-            matched_rule(&rules, &event).map(|rule| rule.id.as_str()),
-            Some("default-deepreivew")
-        );
+        for tag in ["deepReview", "cli_handle"] {
+            let mut event = event(NotificationSource::Custom);
+            event.tag = Some(tag.into());
+            event.tags = Some(vec!["NB_RD_2/flystone-slim".into()]);
+            assert_eq!(
+                matched_rule(&rules, &event).map(|rule| rule.id.as_str()),
+                Some("default-deepreivew")
+            );
+        }
     }
 
     #[test]

@@ -269,7 +269,7 @@ Popup display duration is configured per severity level (**Settings → Notifica
 
 Notification handling opens a new CLI session in a project directory so you can continue working on the issue behind a notification. Handling actions appear only for notifications that match an enabled handling rule. After a match, a new session starts only when you click **Open CLI** in the notification details; receiving a notification or matching a rule never starts one automatically. It does not locate or resume the session that produced the notification, and it never automatically prefills, copies, or sends the prompt.
 
-On first launch, after resetting configuration, or the first upgrade of an existing configuration with no rules, the configuration contains one `deepReview` rule. It matches only `tag = deepReview` and leaves the CLI empty so the user chooses one each time in the handling dialog. Existing custom rules are preserved, and the default-rule migration runs only once. Upgrading also corrects the `deepReivew` typo in the previous built-in rule.
+On first launch, after resetting configuration, or the first upgrade of an existing configuration with no rules, the configuration contains one `deepReview` rule. It matches either `tag = deepReview` or `tag = cli_handle` and leaves the CLI empty so the user chooses one each time in the handling dialog. Existing custom rules are preserved, and default-rule initialization runs only once. Upgrading also corrects the `deepReivew` typo in the previous built-in rule and adds the `cli_handle` tag to an existing built-in rule.
 
 ### Open a CLI from notification details
 

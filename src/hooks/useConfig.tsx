@@ -15,7 +15,7 @@ const defaultConfig: AppConfig = {
       id: "default-deepreivew",
       name: "deepReview",
       enabled: true,
-      tags: ["deepReview"],
+      tags: ["deepReview", "cli_handle"],
       cli_id: "",
       prompt_template: "",
     }],
